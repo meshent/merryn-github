@@ -1945,7 +1945,10 @@ class EndToEnd(Fixture):
         subprocess.run(["git", "fetch", "-q", str(self.bare("Down")), "release"], cwd=work, check=True)
         subprocess.run(["git", "reset", "-q", "--hard", "FETCH_HEAD"], cwd=work, check=True)
         self.commit_to("Down", "release", {"Down.Lib/Lane.cs": "namespace Down; public class Lane {}"})
-        # Train 2 rebuilds Down only and publishes it; its promotion never happens (stranded).
+        # Train 2 rebuilds Down only and publishes it; its promotion never happens (stranded). Its stamp must be a later
+        # clock reading than train 1's: two trains inside one two-second window share a version and train 1's tag.
+        while self.module.stamp_of(first) == self.module.stamp():
+            time.sleep(0.2)
         for step in ("plan", "build"):
             result = self.train(step)
             self.assertEqual(result.returncode, 0, result.stdout)
