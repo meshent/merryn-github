@@ -111,7 +111,7 @@ on:
         type: string
         default: ubuntu-latest
       merryn-api:
-        description: "The train manager: the Merryn API base the merryn-gate job asks (e.g. https://meshnet.merryn.dev/api/v1); empty skips the check unless require-merryn-train"
+        description: "The Merryn API base the merryn-gate job asks, as dispatch_train passed it (its merryn-api input); the repository keeps no Merryn address or secret"
         type: string
         default: ""
       merryn-project:
@@ -145,9 +145,6 @@ on:
         required: false
       merryn-url:
         description: Endpoint the release record is POSTed to; unset skips the record
-        required: false
-      merryn-train-token:
-        description: "A Merryn bearer token with the read scope in the train's project: merryn-gate verifies the run with it, and the last job reports the run's conclusion"
         required: false
     outputs:
       version:
@@ -189,12 +186,13 @@ jobs:
           cat > "$RUNNER_TEMP/merryn_gate.py" <<'MERRYN_GATE_PY'
           """The train manager's gate: `verify` (the first job) and `report` (the last). Standard library only.
 
-          verify  POST <api>/trains/<train>/verify {token, runId, dryRun, split}. Anything but 200 fails the run, naming
+          verify  POST <api>/train-runs/<train>/verify {token, runId, dryRun, split}, with no bearer token: the one-time
+                  dispatch token is the proof, so the calling repository keeps no Merryn secret. Anything but 200 fails the run, naming
                   Merryn's reason. For a live run (not promote-only) Merryn answers the approved heads; each must still be
                   what the split (else the ref) points at in that repository, read with git ls-remote.
-          report  POST <api>/trains/<train>/runs {token, runId, conclusion}: the run's outcome on the train. Best effort.
+          report  POST <api>/train-runs/<train>/report {token, runId, conclusion}: the run's outcome on the train. Best effort.
 
-          Environment: MERRYN_API, MERRYN_TRAIN, MERRYN_DISPATCH, MERRYN_TRAIN_TOKEN, REQUIRE_MERRYN_TRAIN, TRAIN_DRY_RUN,
+          Environment: MERRYN_API, MERRYN_TRAIN, MERRYN_DISPATCH, REQUIRE_MERRYN_TRAIN, TRAIN_DRY_RUN,
           TRAIN_SPLIT, TRAIN_REF, TRAIN_PROMOTE, TRAIN_MANIFEST, REPOS_TOKEN, GITHUB_RUN_ID, TRAIN_CONCLUSION.
           """
           import base64
@@ -216,9 +214,9 @@ jobs:
                     "-c", "filter.lfs.required=false", "-c", "core.hooksPath=/dev/null"]
 
 
-          def post(url, body, bearer):
+          def post(url, body):
               req = urllib.request.Request(url, data=json.dumps(body).encode(), method="POST",
-                                           headers={"Content-Type": "application/json", "Authorization": f"Bearer {bearer}"})
+                                           headers={"Content-Type": "application/json"})
               try:
                   with urllib.request.urlopen(req, timeout=30) as res:
                       return res.status, json.loads(res.read() or b"{}")
@@ -254,19 +252,19 @@ jobs:
 
 
           def verify():
-              train, token, api, bearer = env("MERRYN_TRAIN"), env("MERRYN_DISPATCH"), env("MERRYN_API").rstrip("/"), env("MERRYN_TRAIN_TOKEN")
+              train, token, api = env("MERRYN_TRAIN"), env("MERRYN_DISPATCH"), env("MERRYN_API").rstrip("/")
               required = env("REQUIRE_MERRYN_TRAIN").lower() == "true"
               if not train and not required:
                   print("No Merryn train named and none required: not checked.")
                   return 0
-              missing = [n for n, v in (("merryn-train", train), ("merryn-dispatch", token), ("merryn-api", api), ("merryn-train-token", bearer)) if not v]
+              missing = [n for n, v in (("merryn-train", train), ("merryn-dispatch", token), ("merryn-api", api)) if not v]
               if missing:
                   return fail(f"This train run carries no Merryn train ({', '.join(missing)} missing). Only the train's holder dispatches it, "
                               "through Merryn: dispatch_train answers the inputs this run needs.")
               dry = env("TRAIN_DRY_RUN", "true").lower() != "false"
               split = env("TRAIN_SPLIT")
-              status, body = post(f"{api}/trains/{urllib.parse.quote(train, safe='')}/verify",
-                                  {"token": token, "runId": env("GITHUB_RUN_ID"), "dryRun": dry, "split": split or None}, bearer)
+              status, body = post(f"{api}/train-runs/{urllib.parse.quote(train, safe='')}/verify",
+                                  {"token": token, "runId": env("GITHUB_RUN_ID"), "dryRun": dry, "split": split or None})
               if status != 200:
                   return fail(f"Merryn refused this run of train {train} ({status} {body.get('code', '?')}): {body.get('message', body)}")
               detail = body.get("detail") or {}
@@ -288,13 +286,13 @@ jobs:
 
 
           def report():
-              train, token, api, bearer = env("MERRYN_TRAIN"), env("MERRYN_DISPATCH"), env("MERRYN_API").rstrip("/"), env("MERRYN_TRAIN_TOKEN")
-              if not (train and token and api and bearer):
+              train, token, api = env("MERRYN_TRAIN"), env("MERRYN_DISPATCH"), env("MERRYN_API").rstrip("/")
+              if not (train and token and api):
                   return 0
               conclusion = {"success": "success", "failure": "failure"}.get(env("TRAIN_CONCLUSION"), "cancelled")
-              status, body = post(f"{api}/trains/{urllib.parse.quote(train, safe='')}/runs",
+              status, body = post(f"{api}/train-runs/{urllib.parse.quote(train, safe='')}/report",
                                   {"token": token, "runId": env("GITHUB_RUN_ID"), "conclusion": conclusion,
-                                   "url": f"{env('GITHUB_SERVER_URL', 'https://github.com')}/{env('GITHUB_REPOSITORY')}/actions/runs/{env('GITHUB_RUN_ID')}"}, bearer)
+                                   "url": f"{env('GITHUB_SERVER_URL', 'https://github.com')}/{env('GITHUB_REPOSITORY')}/actions/runs/{env('GITHUB_RUN_ID')}"})
               print(f"Merryn: run recorded as {conclusion} ({status} {body.get('code', 'ok')}).")
               return 0
 
@@ -308,7 +306,6 @@ jobs:
           MERRYN_API: ${{ inputs.merryn-api }}
           MERRYN_TRAIN: ${{ inputs.merryn-train }}
           MERRYN_DISPATCH: ${{ inputs.merryn-dispatch }}
-          MERRYN_TRAIN_TOKEN: ${{ secrets.merryn-train-token }}
           REQUIRE_MERRYN_TRAIN: ${{ inputs.require-merryn-train }}
           TRAIN_DRY_RUN: ${{ inputs.dry-run }}
           TRAIN_SPLIT: ${{ inputs.split }}
@@ -2287,19 +2284,18 @@ jobs:
           MERRYN_API: ${{ inputs.merryn-api }}
           MERRYN_TRAIN: ${{ inputs.merryn-train }}
           MERRYN_DISPATCH: ${{ inputs.merryn-dispatch }}
-          MERRYN_TRAIN_TOKEN: ${{ secrets.merryn-train-token }}
           TRAIN_CONCLUSION: ${{ needs.train.result }}
         run: |
           python3 - <<'REPORT_PY'
           import json, os, urllib.error, urllib.parse, urllib.request
           e = lambda n: (os.environ.get(n) or "").strip()
-          train, token, api, bearer = e("MERRYN_TRAIN"), e("MERRYN_DISPATCH"), e("MERRYN_API").rstrip("/"), e("MERRYN_TRAIN_TOKEN")
-          if train and token and api and bearer:
+          train, token, api = e("MERRYN_TRAIN"), e("MERRYN_DISPATCH"), e("MERRYN_API").rstrip("/")
+          if train and token and api:
               conclusion = {"success": "success", "failure": "failure"}.get(e("TRAIN_CONCLUSION"), "cancelled")
               url = f"{e('GITHUB_SERVER_URL') or 'https://github.com'}/{e('GITHUB_REPOSITORY')}/actions/runs/{e('GITHUB_RUN_ID')}"
-              req = urllib.request.Request(f"{api}/trains/{urllib.parse.quote(train, safe='')}/runs", method="POST",
+              req = urllib.request.Request(f"{api}/train-runs/{urllib.parse.quote(train, safe='')}/report", method="POST",
                   data=json.dumps({"token": token, "runId": e("GITHUB_RUN_ID"), "conclusion": conclusion, "url": url}).encode(),
-                  headers={"Content-Type": "application/json", "Authorization": f"Bearer {bearer}"})
+                  headers={"Content-Type": "application/json"})
               try:
                   with urllib.request.urlopen(req, timeout=30) as res:
                       print(f"Merryn: run recorded as {conclusion} ({res.status}).")

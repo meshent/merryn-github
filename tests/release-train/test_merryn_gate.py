@@ -22,7 +22,7 @@ import yaml
 
 ROOT = Path(__file__).resolve().parents[2]
 WORKFLOW = ROOT / ".github/workflows/dotnet-release-train.yml"
-GATE_ENV = ("MERRYN_API", "MERRYN_TRAIN", "MERRYN_DISPATCH", "MERRYN_TRAIN_TOKEN", "REQUIRE_MERRYN_TRAIN", "TRAIN_DRY_RUN",
+GATE_ENV = ("MERRYN_API", "MERRYN_TRAIN", "MERRYN_DISPATCH", "REQUIRE_MERRYN_TRAIN", "TRAIN_DRY_RUN",
             "TRAIN_SPLIT", "TRAIN_REF", "TRAIN_PROMOTE", "TRAIN_MANIFEST", "REPOS_TOKEN", "GITHUB_RUN_ID")
 
 
@@ -109,7 +109,7 @@ class Gate(unittest.TestCase):
             os.environ.pop(k, None)
         os.environ.update({"MERRYN_API": f"http://127.0.0.1:{self.server.server_port}/api/v1",
                            "MERRYN_TRAIN": "coordinator:train-1", "MERRYN_DISPATCH": "d1.secret",
-                           "MERRYN_TRAIN_TOKEN": "read-token", "REQUIRE_MERRYN_TRAIN": "true",
+                           "REQUIRE_MERRYN_TRAIN": "true",
                            "TRAIN_DRY_RUN": "true", "GITHUB_RUN_ID": "4242"})
 
     def tearDown(self):
@@ -151,8 +151,8 @@ class Gate(unittest.TestCase):
         self.assertIn("train-not-held", out)
         self.assertIn("held by claude-ai:claude@meshnet-7", out)
         path, auth, body = self.server.seen[0]
-        self.assertEqual(path, "/api/v1/trains/coordinator%3Atrain-1/verify")
-        self.assertEqual(auth, "Bearer read-token")
+        self.assertEqual(path, "/api/v1/train-runs/coordinator%3Atrain-1/verify")
+        self.assertIsNone(auth)   # no bearer token: the repository keeps no Merryn secret
         self.assertEqual(body, {"token": "d1.secret", "runId": "4242", "dryRun": True, "split": None})
 
     def test_a_valid_dry_run_passes(self):
@@ -174,3 +174,12 @@ class Gate(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
+
+
+class NoRepositorySecret(unittest.TestCase):
+    """The owner, 2026-12-01: the train is managed through Merryn's MCP, not in the repository's settings."""
+
+    def test_the_workflow_takes_no_merryn_train_secret(self):
+        call = workflow()[True]["workflow_call"]
+        self.assertNotIn("merryn-train-token", call.get("secrets", {}))
+        self.assertNotIn("MERRYN_TRAIN_TOKEN", WORKFLOW.read_text(encoding="utf-8"))

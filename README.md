@@ -198,7 +198,7 @@ then dispatch it with `dry-run: false` once the owner says yes.
 | secret `packages-token` | `read:packages` for restore; on a live train also `write:packages` |
 | secret `dispatch-token` | accepted and unused: the caller deploys, once, from `hosts-promoted` |
 | secrets `merryn-url`, `merryn-token` | when set, a live train that published and promoted POSTs its release record (version, repos with their commits and the item keys found in their commit messages since the last tag, packages, run URL) to `merryn-url` with the token as a bearer. A failed POST warns and never fails a published train |
-| `merryn-api`, `merryn-project`, `merryn-train`, `merryn-dispatch`, `require-merryn-train`, secret `merryn-train-token` | the train manager's gate (below). `merryn-project` names the concurrency group (`release-train-<project>`, the repository owner when empty) |
+| `merryn-api`, `merryn-project`, `merryn-train`, `merryn-dispatch`, `require-merryn-train` | the train manager's gate (below): `dispatch_train` passes `merryn-api`, `merryn-train` and `merryn-dispatch`; no secret. `merryn-project` names the concurrency group (`release-train-<project>`, the repository owner when empty) |
 | output `version` | the train version, which is also the `train/<version>` tag |
 | input `node-version` | the Node.js version the manifest's frontends' gates run on (default `22`) |
 | output `frontends-ready` | `repo=sha` entries, comma-separated: the manifest's `frontends` this live train selected, at the sha the plan archived for their gate. Set only when every gate passed in the `frontend-gates` job and the promote step promoted every repository and host it selected (empty on a dry run, when no frontend rode, when a gate failed, and when anything stranded). The caller's cue to promote them after its deploy: call this workflow again with `promote-only` set to it, `version` to the train version and `dry-run: false` (see the frontends paragraph below) |
@@ -309,12 +309,13 @@ and a second dispatch waits for the first instead of racing it.
 **The train manager's gate.** Each project has at most one active train in Merryn, held by exactly one session, and only
 the holder dispatches it: Merryn's `dispatch_train` issues a one-time token and answers the inputs `merryn-train`
 (the train's key) and `merryn-dispatch` (the token). The first job, `merryn-gate`, runs whenever the caller sets
-`require-merryn-train` or names a train. It POSTs `<merryn-api>/trains/<train>/verify` with the token, this run's id,
-dry-run and split, bearing `merryn-train-token` (a Merryn read token). Anything but 200 fails the run before the train
+`require-merryn-train` or names a train. It POSTs `<merryn-api>/train-runs/<train>/verify` with the token, this run's id,
+dry-run and split. There is no bearer token: the one-time dispatch token is the proof, and `merryn-api` comes from the
+dispatch too, so the calling repository keeps no Merryn secret or setting (the train is managed through Merryn's MCP). Anything but 200 fails the run before the train
 job starts, with Merryn's reason, which names the holder. For a live run Merryn also answers the heads the owner
 approved; the gate reads each repository's split (else `ref`) with `git ls-remote` and fails when any head moved, since
 a moved head voids the approval. A token is valid for one run only. The last job, `merryn-report`, POSTs the train job's
-conclusion to `<merryn-api>/trains/<train>/runs` (best effort; the holder can record it with `record_train_run`).
+conclusion to `<merryn-api>/train-runs/<train>/report` (best effort; the holder can record it with `record_train_run`).
 A caller that sets neither input runs as before. `tests/release-train/test_merryn_gate.py` tests the gate script
 (extracted from the workflow) against a fake Merryn, and the job wiring. The script lives inside the workflow file, so a pinned tag pins the logic too.
 `tests/release-train/test_train.py` extracts it from there and tests it: run it with Python 3 and PyYAML, and add
