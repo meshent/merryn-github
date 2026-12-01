@@ -1,0 +1,176 @@
+"""Tests for the train manager's gate in .github/workflows/dotnet-release-train.yml.
+
+The gate script is extracted from the workflow file itself, so these always test the copy that ships. Only one session
+ever drives a train: Merryn issues a one-time dispatch token to the train's holder, the gate (the first job) presents it,
+and a run Merryn refuses fails before anything is built. The train job runs in the project's concurrency group, so two
+quick dispatches queue behind each other instead of racing.
+
+    python3 tests/release-train/test_merryn_gate.py      # needs Python 3 and PyYAML
+"""
+import contextlib
+import importlib.util
+import io
+import json
+import os
+import tempfile
+import threading
+import unittest
+from http.server import BaseHTTPRequestHandler, HTTPServer
+from pathlib import Path
+
+import yaml
+
+ROOT = Path(__file__).resolve().parents[2]
+WORKFLOW = ROOT / ".github/workflows/dotnet-release-train.yml"
+GATE_ENV = ("MERRYN_API", "MERRYN_TRAIN", "MERRYN_DISPATCH", "MERRYN_TRAIN_TOKEN", "REQUIRE_MERRYN_TRAIN", "TRAIN_DRY_RUN",
+            "TRAIN_SPLIT", "TRAIN_REF", "TRAIN_PROMOTE", "TRAIN_MANIFEST", "REPOS_TOKEN", "GITHUB_RUN_ID")
+
+
+def workflow():
+    return yaml.safe_load(WORKFLOW.read_text(encoding="utf-8"))
+
+
+def load_gate(work):
+    jobs = workflow()["jobs"]
+    if "merryn-gate" not in jobs:
+        raise AssertionError("dotnet-release-train.yml has no merryn-gate job")
+    run = next(s for s in jobs["merryn-gate"]["steps"] if s.get("name") == "Write the Merryn gate script")["run"]
+    script = run.split("<<'MERRYN_GATE_PY'\n", 1)[1].rsplit("MERRYN_GATE_PY", 1)[0]
+    path = Path(work) / "merryn_gate.py"
+    path.write_text(script, encoding="utf-8")
+    spec = importlib.util.spec_from_file_location("merryn_gate", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+class Workflow(unittest.TestCase):
+    """The workflow's shape: the gate runs first, the train waits on it and on the project's concurrency group."""
+
+    def setUp(self):
+        self.jobs = workflow()["jobs"]
+
+    def test_the_gate_is_the_first_job_and_the_train_needs_it(self):
+        self.assertIn("merryn-gate", self.jobs)
+        self.assertNotIn("needs", self.jobs["merryn-gate"])
+        needs = self.jobs["train"].get("needs")
+        self.assertIn("merryn-gate", [needs] if isinstance(needs, str) else (needs or []))
+        cond = self.jobs["train"]["if"]
+        # A failed gate stops the train; a skipped one (no train named, none required) lets it run as before.
+        self.assertIn("needs.merryn-gate.result == 'success'", cond)
+        self.assertIn("needs.merryn-gate.result == 'skipped'", cond)
+        self.assertIn("!cancelled()", cond)
+
+    def test_the_gate_runs_when_a_train_is_required_or_named(self):
+        cond = self.jobs["merryn-gate"]["if"]
+        self.assertIn("inputs.require-merryn-train", cond)
+        self.assertIn("inputs.merryn-train != ''", cond)
+
+    def test_two_dispatches_of_one_project_queue_behind_each_other(self):
+        group = self.jobs["train"]["concurrency"]
+        self.assertEqual(group["group"], "release-train-${{ inputs.merryn-project || github.repository_owner }}")
+        self.assertIs(group["cancel-in-progress"], False)
+
+    def test_the_outcome_is_reported_after_the_train_whatever_it_was(self):
+        report = self.jobs["merryn-report"]
+        self.assertEqual(sorted(report["needs"]), ["merryn-gate", "train"])
+        self.assertIn("always()", report["if"])
+        self.assertIn("needs.merryn-gate.result == 'success'", report["if"])
+
+
+class Handler(BaseHTTPRequestHandler):
+    def do_POST(self):
+        body = json.loads(self.rfile.read(int(self.headers.get("Content-Length") or 0)) or b"{}")
+        self.server.seen.append((self.path, self.headers.get("Authorization"), body))
+        status, answer = self.server.answer
+        data = json.dumps(answer).encode()
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+    def log_message(self, *args):
+        pass
+
+
+class Gate(unittest.TestCase):
+    """The gate script against a fake Merryn."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.gate = load_gate(self.tmp.name)
+        self.server = HTTPServer(("127.0.0.1", 0), Handler)
+        self.server.seen = []
+        self.server.answer = (200, {"ok": True, "detail": {"train": "coordinator:train-1", "dryRun": True}})
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        self.saved = {k: os.environ.get(k) for k in GATE_ENV}
+        for k in GATE_ENV:
+            os.environ.pop(k, None)
+        os.environ.update({"MERRYN_API": f"http://127.0.0.1:{self.server.server_port}/api/v1",
+                           "MERRYN_TRAIN": "coordinator:train-1", "MERRYN_DISPATCH": "d1.secret",
+                           "MERRYN_TRAIN_TOKEN": "read-token", "REQUIRE_MERRYN_TRAIN": "true",
+                           "TRAIN_DRY_RUN": "true", "GITHUB_RUN_ID": "4242"})
+
+    def tearDown(self):
+        self.server.shutdown()
+        self.server.server_close()
+        for k, v in self.saved.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+        self.tmp.cleanup()
+
+    def verify(self):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            code = self.gate.verify()
+        return code, out.getvalue()
+
+    def test_a_run_without_a_train_fails_its_first_job_when_one_is_required(self):
+        for name in ("MERRYN_TRAIN", "MERRYN_DISPATCH"):
+            os.environ.pop(name)
+        code, out = self.verify()
+        self.assertEqual(code, 1)
+        self.assertIn("carries no Merryn train", out)
+        self.assertEqual(self.server.seen, [])
+
+    def test_a_run_without_a_train_passes_when_none_is_required(self):
+        for name in ("MERRYN_TRAIN", "MERRYN_DISPATCH", "REQUIRE_MERRYN_TRAIN"):
+            os.environ.pop(name)
+        code, _ = self.verify()
+        self.assertEqual(code, 0)
+        self.assertEqual(self.server.seen, [])
+
+    def test_a_run_merryn_refuses_fails_naming_the_reason(self):
+        self.server.answer = (403, {"ok": False, "code": "train-not-held",
+                                    "message": "The train is held by claude-ai:claude@meshnet-7 (session s1), not the dispatcher."})
+        code, out = self.verify()
+        self.assertEqual(code, 1)
+        self.assertIn("train-not-held", out)
+        self.assertIn("held by claude-ai:claude@meshnet-7", out)
+        path, auth, body = self.server.seen[0]
+        self.assertEqual(path, "/api/v1/trains/coordinator%3Atrain-1/verify")
+        self.assertEqual(auth, "Bearer read-token")
+        self.assertEqual(body, {"token": "d1.secret", "runId": "4242", "dryRun": True, "split": None})
+
+    def test_a_valid_dry_run_passes(self):
+        code, out = self.verify()
+        self.assertEqual(code, 0, out)
+
+    def test_a_live_run_fails_when_an_approved_head_moved(self):
+        os.environ.update({"TRAIN_DRY_RUN": "false", "TRAIN_SPLIT": "release-2026-12-01"})
+        self.server.answer = (200, {"ok": True, "detail": {"dryRun": False, "approvedHeads": {"meshNet.Pay": "aaaaaaa1111"}}})
+        heads = {"meshNet.Pay": "bbbbbbb2222"}
+        self.gate.ls_remote = lambda repo, branch: heads.get(repo, "") if branch == "release-2026-12-01" else ""
+        code, out = self.verify()
+        self.assertEqual(code, 1)
+        self.assertIn("approval of train coordinator:train-1 is void", out)
+        heads["meshNet.Pay"] = "aaaaaaa1111ffff"
+        code, out = self.verify()
+        self.assertEqual(code, 0, out)
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

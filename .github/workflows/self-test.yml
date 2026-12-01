@@ -31,6 +31,8 @@ jobs:
         with:
           dotnet-version: "10.0.x"
       - run: python3 -m pip install --quiet pyyaml
+      - name: Train manager gate tests
+        run: python3 tests/release-train/test_merryn_gate.py
       - name: Release-train tests
         run: python3 tests/release-train/test_train.py
         env:
