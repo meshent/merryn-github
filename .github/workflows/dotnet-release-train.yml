@@ -110,6 +110,26 @@ on:
         description: The runner label the train job runs on. The host test suites are CPU-bound, so a larger runner shortens the train roughly in proportion to its cores
         type: string
         default: ubuntu-latest
+      merryn-api:
+        description: "The Merryn API base the merryn-gate job asks, as dispatch_train passed it (its merryn-api input); the repository keeps no Merryn address or secret"
+        type: string
+        default: ""
+      merryn-project:
+        description: The Merryn project the train belongs to; names the concurrency group (release-train-<project>), the repository owner when empty
+        type: string
+        default: ""
+      merryn-train:
+        description: "The train's key in Merryn (e.g. coordinator:train-3), as dispatch_train passed it"
+        type: string
+        default: ""
+      merryn-dispatch:
+        description: "The one-time dispatch token dispatch_train issued (d1.<secret>); it is valid for one run"
+        type: string
+        default: ""
+      require-merryn-train:
+        description: "Refuse (fail the first job) a run that does not carry a train Merryn says is active and whose dispatcher is its holder"
+        type: boolean
+        default: false
     secrets:
       repos-token:
         description: Reads every manifest repository; on a live train also pushes main and train/* tags, and with `split` it creates that branch
@@ -141,16 +161,173 @@ permissions:
   contents: read
 
 jobs:
+  # The train manager's check (Merryn): before anything is cloned, built or pushed, the run proves it was dispatched by the
+  # train's holder through Merryn (dispatch_train). Merryn answers 200 only when the train is active, has a live holder, the
+  # token is one of its dispatches made by that holder, the token has not served another run, the run's mode (dry or
+  # live) is the dispatch's, and, live, every owner prerequisite is checked off and the approved heads still hold. A live
+  # run also compares the approved heads with what the split (or ref) points at now: any head that moved fails it.
+  # With require-merryn-train off and no train passed, the job is skipped and the train runs as before.
+  merryn-gate:
+    if: ${{ inputs.require-merryn-train || inputs.merryn-train != '' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: caller
+          sparse-checkout: ${{ inputs.manifest }}
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+
+      - name: Write the Merryn gate script
+        run: |
+          cat > "$RUNNER_TEMP/merryn_gate.py" <<'MERRYN_GATE_PY'
+          """The train manager's gate: `verify` (the first job) and `report` (the last). Standard library only.
+
+          verify  POST <api>/train-runs/<train>/verify {token, runId, dryRun, split}, with no bearer token: the one-time
+                  dispatch token is the proof, so the calling repository keeps no Merryn secret. Anything but 200 fails the run, naming
+                  Merryn's reason. For a live run (not promote-only) Merryn answers the approved heads; each must still be
+                  what the split (else the ref) points at in that repository, read with git ls-remote.
+          report  POST <api>/train-runs/<train>/report {token, runId, conclusion}: the run's outcome on the train. Best effort.
+
+          Environment: MERRYN_API, MERRYN_TRAIN, MERRYN_DISPATCH, REQUIRE_MERRYN_TRAIN, TRAIN_DRY_RUN,
+          TRAIN_SPLIT, TRAIN_REF, TRAIN_PROMOTE, TRAIN_MANIFEST, REPOS_TOKEN, GITHUB_RUN_ID, TRAIN_CONCLUSION.
+          """
+          import base64
+          import json
+          import os
+          import subprocess
+          import sys
+          import urllib.error
+          import urllib.parse
+          import urllib.request
+
+
+          def env(name, default=""):
+              return (os.environ.get(name) or default).strip()
+
+
+          # The train script's guard (coordinator:C149): no LFS filter and no hook in any git the token rides with.
+          NO_LFS = ["-c", "filter.lfs.process=", "-c", "filter.lfs.smudge=", "-c", "filter.lfs.clean=",
+                    "-c", "filter.lfs.required=false", "-c", "core.hooksPath=/dev/null"]
+
+
+          def post(url, body):
+              req = urllib.request.Request(url, data=json.dumps(body).encode(), method="POST",
+                                           headers={"Content-Type": "application/json"})
+              try:
+                  with urllib.request.urlopen(req, timeout=30) as res:
+                      return res.status, json.loads(res.read() or b"{}")
+              except urllib.error.HTTPError as e:
+                  try:
+                      return e.code, json.loads(e.read() or b"{}")
+                  except ValueError:
+                      return e.code, {}
+
+
+          def org():
+              path = env("TRAIN_MANIFEST", "caller/release-train.json")
+              try:
+                  with open(path, encoding="utf-8") as f:
+                      return json.load(f).get("org", "")
+              except (OSError, ValueError):
+                  return ""
+
+
+          def ls_remote(repo, branch):
+              owner, _, name = repo.rpartition("/")
+              owner = owner or org()
+              auth = base64.b64encode(f"x-access-token:{env('REPOS_TOKEN')}".encode()).decode()
+              out = subprocess.run(["git", *NO_LFS, "-c", f"http.extraheader=AUTHORIZATION: basic {auth}", "ls-remote",
+                                    f"https://github.com/{owner}/{name}", f"refs/heads/{branch}"],
+                                   capture_output=True, text=True, timeout=60)
+              return out.stdout.split()[0] if out.returncode == 0 and out.stdout.strip() else ""
+
+
+          def fail(message):
+              print(f"::error::{message}", flush=True)
+              return 1
+
+
+          def verify():
+              train, token, api = env("MERRYN_TRAIN"), env("MERRYN_DISPATCH"), env("MERRYN_API").rstrip("/")
+              required = env("REQUIRE_MERRYN_TRAIN").lower() == "true"
+              if not train and not required:
+                  print("No Merryn train named and none required: not checked.")
+                  return 0
+              missing = [n for n, v in (("merryn-train", train), ("merryn-dispatch", token), ("merryn-api", api)) if not v]
+              if missing:
+                  return fail(f"This train run carries no Merryn train ({', '.join(missing)} missing). Only the train's holder dispatches it, "
+                              "through Merryn: dispatch_train answers the inputs this run needs.")
+              dry = env("TRAIN_DRY_RUN", "true").lower() != "false"
+              split = env("TRAIN_SPLIT")
+              status, body = post(f"{api}/train-runs/{urllib.parse.quote(train, safe='')}/verify",
+                                  {"token": token, "runId": env("GITHUB_RUN_ID"), "dryRun": dry, "split": split or None})
+              if status != 200:
+                  return fail(f"Merryn refused this run of train {train} ({status} {body.get('code', '?')}): {body.get('message', body)}")
+              detail = body.get("detail") or {}
+              print(f"Merryn: train {detail.get('train')} ({detail.get('label')}) dispatch {detail.get('dispatch')}, held by {detail.get('holder')}; "
+                    f"{'dry run' if detail.get('dryRun') else 'LIVE'}.", flush=True)
+              approved = detail.get("approvedHeads") or {}
+              if not dry and not env("TRAIN_PROMOTE") and approved:
+                  branch = split or env("TRAIN_REF", "release")
+                  moved = []
+                  for repo, sha in sorted(approved.items()):
+                      head = ls_remote(repo, branch)
+                      n = min(len(head), len(sha))
+                      if n < 7 or head[:n].lower() != sha[:n].lower():
+                          moved.append(f"{repo} approved {sha[:12]}, now {head[:12] or 'missing'}")
+                  if moved:
+                      return fail(f"The owner's approval of train {train} is void: {'; '.join(moved)} on {branch}. Ask the owner to approve the new heads.")
+                  print(f"All {len(approved)} approved head(s) still hold on {branch}.")
+              return 0
+
+
+          def report():
+              train, token, api = env("MERRYN_TRAIN"), env("MERRYN_DISPATCH"), env("MERRYN_API").rstrip("/")
+              if not (train and token and api):
+                  return 0
+              conclusion = {"success": "success", "failure": "failure"}.get(env("TRAIN_CONCLUSION"), "cancelled")
+              status, body = post(f"{api}/train-runs/{urllib.parse.quote(train, safe='')}/report",
+                                  {"token": token, "runId": env("GITHUB_RUN_ID"), "conclusion": conclusion,
+                                   "url": f"{env('GITHUB_SERVER_URL', 'https://github.com')}/{env('GITHUB_REPOSITORY')}/actions/runs/{env('GITHUB_RUN_ID')}"})
+              print(f"Merryn: run recorded as {conclusion} ({status} {body.get('code', 'ok')}).")
+              return 0
+
+
+          if __name__ == "__main__":
+              sys.exit({"verify": verify, "report": report}[sys.argv[1]]())
+          MERRYN_GATE_PY
+
+      - name: Verify the run with Merryn
+        env:
+          MERRYN_API: ${{ inputs.merryn-api }}
+          MERRYN_TRAIN: ${{ inputs.merryn-train }}
+          MERRYN_DISPATCH: ${{ inputs.merryn-dispatch }}
+          REQUIRE_MERRYN_TRAIN: ${{ inputs.require-merryn-train }}
+          TRAIN_DRY_RUN: ${{ inputs.dry-run }}
+          TRAIN_SPLIT: ${{ inputs.split }}
+          TRAIN_REF: ${{ inputs.ref }}
+          TRAIN_PROMOTE: ${{ inputs.promote-only }}
+          TRAIN_MANIFEST: caller/${{ inputs.manifest }}
+          REPOS_TOKEN: ${{ secrets.repos-token }}
+        run: python3 "$RUNNER_TEMP/merryn_gate.py" verify
+
   train:
-    if: ${{ vars.ACTIONS_BUDGET_STATE != 'hard' || inputs.override }}
+    needs: merryn-gate
+    if: ${{ !cancelled() && (needs.merryn-gate.result == 'success' || needs.merryn-gate.result == 'skipped') && (vars.ACTIONS_BUDGET_STATE != 'hard' || inputs.override) }}
     runs-on: ${{ inputs.runner }}
     timeout-minutes: 180
-    # One train at a time per organization, and a train is never cancelled half-way: a killed publish strands a
-    # half-train on the feed. The caller's after-deploy promote-only call for frontends queues in this group too, and GitHub
-    # keeps one pending run per group: a train dispatched while it waits replaces it, and that run's frontends are then not
-    # promoted (the run shows the frontends job cancelled; finish it with promote-only and that train's frontends-ready).
+    # One train at a time per project (merryn-project; the organization when it is not given), and a train is never
+    # cancelled half-way: a killed publish strands a half-train on the feed. A second dispatch queues behind the first
+    # instead of running beside it, even if the Merryn check is bypassed. The caller's after-deploy promote-only call for
+    # frontends queues in this group too, and GitHub keeps one pending run per group: a train dispatched while it waits
+    # replaces it, and that run's frontends are then not promoted (the run shows the frontends job cancelled; finish it
+    # with promote-only and that train's frontends-ready).
     concurrency:
-      group: release-train-${{ github.repository_owner }}
+      group: release-train-${{ inputs.merryn-project || github.repository_owner }}
       cancel-in-progress: false
     outputs:
       version: ${{ steps.plan.outputs.version || steps.promote-only.outputs.version }}
@@ -2092,3 +2269,36 @@ jobs:
           print(f"{repo}: gate passed at {sha[:12]}", flush=True)
           summary(f"- ✅ Frontend {repo} at `{sha[:12]}`: gate passed ({len(gate)} command(s)).")
           GATE_PY
+
+  # The train manager: the run's outcome on the train in Merryn (best effort; the holder can always record it with
+  # record_train_run). Only for a run Merryn verified, and not for the caller's promote-only follow-up call.
+  merryn-report:
+    needs: [merryn-gate, train]
+    if: ${{ always() && needs.merryn-gate.result == 'success' && inputs.merryn-train != '' && inputs.promote-only == '' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions: {}
+    steps:
+      - name: Report the run to Merryn
+        env:
+          MERRYN_API: ${{ inputs.merryn-api }}
+          MERRYN_TRAIN: ${{ inputs.merryn-train }}
+          MERRYN_DISPATCH: ${{ inputs.merryn-dispatch }}
+          TRAIN_CONCLUSION: ${{ needs.train.result }}
+        run: |
+          python3 - <<'REPORT_PY'
+          import json, os, urllib.error, urllib.parse, urllib.request
+          e = lambda n: (os.environ.get(n) or "").strip()
+          train, token, api = e("MERRYN_TRAIN"), e("MERRYN_DISPATCH"), e("MERRYN_API").rstrip("/")
+          if train and token and api:
+              conclusion = {"success": "success", "failure": "failure"}.get(e("TRAIN_CONCLUSION"), "cancelled")
+              url = f"{e('GITHUB_SERVER_URL') or 'https://github.com'}/{e('GITHUB_REPOSITORY')}/actions/runs/{e('GITHUB_RUN_ID')}"
+              req = urllib.request.Request(f"{api}/train-runs/{urllib.parse.quote(train, safe='')}/report", method="POST",
+                  data=json.dumps({"token": token, "runId": e("GITHUB_RUN_ID"), "conclusion": conclusion, "url": url}).encode(),
+                  headers={"Content-Type": "application/json"})
+              try:
+                  with urllib.request.urlopen(req, timeout=30) as res:
+                      print(f"Merryn: run recorded as {conclusion} ({res.status}).")
+              except (urllib.error.URLError, OSError) as err:
+                  print(f"::warning::Merryn did not take the run's outcome ({err}); the holder records it with record_train_run.")
+          REPORT_PY
