@@ -160,7 +160,7 @@ class Unit(unittest.TestCase):
                      repos={n: {**r, "selected": True, "reason": "changed"} for n, r in state["repos"].items()})
         self.train.PLAN.write_text(json.dumps(state))
         with patch.dict(os.environ, GITHUB_STEP_SUMMARY=str(summary)):
-            self.train.cmd_record()
+            self.train.cmd_summary()
         text = summary.read_text()
         self.assertIn("**Failed** (2; nothing is published)", text)
         self.assertIn("- Low: command failed (1): dotnet test Low", text)
@@ -360,7 +360,7 @@ class Unit(unittest.TestCase):
 
         for stranding in (False, True):
             promoted.clear()
-            self.train.PLAN.write_text(json.dumps(plan(stranding)))
+            self.train.write_trusted_plan(plan(stranding))
             with patch.dict(os.environ, GITHUB_OUTPUT=str(out), TRAIN_SOURCE_RECORD=record, TRAIN_MANIFEST=str(manifest)), \
                     patch.object(self.train, "promote_repo", promote):
                 if stranding:
@@ -388,7 +388,7 @@ class Unit(unittest.TestCase):
         summary = Path(self.tmp.name) / "summary.md"
         from unittest.mock import patch
         with patch.dict(os.environ, GITHUB_STEP_SUMMARY=str(summary)):
-            self.train.cmd_record()
+            self.train.cmd_summary()
         text = summary.read_text()
         self.assertIn("| Web.Vocab (frontend) | yes | release is ahead of main | — | vocab:V806 |", text)
         self.assertIn("Frontends: 1 considered, 1 gated in the frontend-gates job and promoted after the deploy.", text)
@@ -405,13 +405,19 @@ class Unit(unittest.TestCase):
                                         "tag": {"tag": "train/0.1.2529.1", "sha": "8" * 40}}},
                 "decisions": {}, "ship": {}, **extra}
 
+    def record_env(self, dry_run=False, **extra):
+        """The release job's record environment: the manifest the plan's names must be in, and the run's own flag."""
+        manifest = Path(self.tmp.name) / "record-manifest.json"
+        manifest.write_text(json.dumps({"org": "o", "repos": ["Lib"], "hosts": ["Api"], "frontends": ["Web.Vocab"]}))
+        return {"TRAIN_MANIFEST": str(manifest), "TRAIN_DRY_RUN": "true" if dry_run else "false", **extra}
+
     def test_a_live_train_names_what_it_shipped_for_merryn_and_releases_each_tagged_repository_on_github(self):
         # 2026-12-02: Merryn's Releases screen listed one release of a month of trains, with no tickets. The run now hands
         # merryn-report what it shipped (per repository its tag, commit and the item keys since the previous train), and
         # every repository it tagged gets a GitHub release on that tag listing the pull requests since the previous one.
         from unittest.mock import patch
         self.train.PLAN.parent.mkdir(parents=True, exist_ok=True)
-        self.train.PLAN.write_text(json.dumps(self.live_plan()))
+        self.train.write_trusted_plan(self.live_plan())
         out = Path(self.tmp.name) / "github_output"
         posted = []
 
@@ -424,7 +430,7 @@ class Unit(unittest.TestCase):
             posted.append((request.full_url, json.loads(request.data), dict(request.header_items())))
             return Response()
 
-        with patch.dict(os.environ, GITHUB_OUTPUT=str(out), REPOS_TOKEN="t0ken", MERRYN_URL=""), \
+        with patch.dict(os.environ, GITHUB_OUTPUT=str(out), REPOS_TOKEN="t0ken", MERRYN_URL="", **self.record_env()), \
                 patch.object(self.train.urllib.request, "urlopen", urlopen):
             self.train.cmd_record()
         summary = json.loads(out.read_text().split("merryn-release=", 1)[1])
@@ -444,22 +450,89 @@ class Unit(unittest.TestCase):
         self.assertIn("lib:L1, lib:L2", body["body"])
         self.assertNotIn("previous_tag_name", posted[1][1])
 
+    def test_record_acts_only_on_a_marked_plan_for_manifest_repositories_this_job_promoted_on_a_live_run(self):
+        """coordinator:C155 review: the build's plan.json reaches the release job, and build code writes it. record creates
+        GitHub releases, the merryn-release output and the Merryn record only from a plan a trusted stage of its own job
+        wrote (marked), only for manifest repositories that plan promoted, and only when the run itself is live."""
+        from unittest.mock import patch
+        self.train.PLAN.parent.mkdir(parents=True, exist_ok=True)
+        out = Path(self.tmp.name) / "github_output"
+
+        def record(env, write):
+            posted = []
+
+            class Response:
+                status = 201
+                def __enter__(self): return self
+                def __exit__(self, *a): return False
+
+            write()
+            if out.exists():
+                out.unlink()
+            with patch.dict(os.environ, GITHUB_OUTPUT=str(out), REPOS_TOKEN="t0ken", MERRYN_URL="http://merryn.invalid/r",
+                            MERRYN_TOKEN="m", **env), \
+                    patch.object(self.train.urllib.request, "urlopen",
+                                 lambda request, timeout=None: posted.append(request.full_url) or Response()):
+                self.train.cmd_record()
+            return posted, out.read_text() if out.exists() else ""
+
+        forged = self.live_plan(promoted=["Lib", "meshent/any-repo-the-pat-can-write", "Elsewhere", "Api"],
+                                stranded=[{"repo": "Lib", "base": "0" * 40, "sha": "0" * 40, "reason": "x"}])
+        # The build's plan, unmarked (intake extracts it as is): nothing at all.
+        posted, outputs = record(self.record_env(), lambda: self.train.PLAN.write_text(json.dumps(forged)))
+        self.assertEqual((posted, outputs), ([], ""))
+        # A marked plan changed afterwards is the build's again.
+        def changed():
+            self.train.write_trusted_plan(self.live_plan())
+            self.train.PLAN.write_text(json.dumps(forged))
+        posted, outputs = record(self.record_env(), changed)
+        self.assertEqual((posted, outputs), ([], ""))
+        # A marked plan that says live, under a dry-run dispatch: the run's own flag wins, nothing is sent.
+        posted, outputs = record(self.record_env(dry_run=True), lambda: self.train.write_trusted_plan(forged))
+        self.assertEqual((posted, outputs), ([], ""))
+        # A marked live plan: a release only for the manifest's repositories, under the manifest's organization.
+        posted, outputs = record(self.record_env(), lambda: self.train.write_trusted_plan(forged))
+        self.assertEqual(posted, ["https://api.github.com/repos/o/Lib/releases", "https://api.github.com/repos/o/Api/releases",
+                                  "http://merryn.invalid/r"])
+        summary = json.loads(outputs.split("merryn-release=", 1)[1])
+        self.assertEqual([r["repo"] for r in summary["repos"]], ["o/Lib", "o/Api", "o/Web.Vocab"])
+
+    def test_pins_are_never_rewritten_through_a_symbolic_link(self):
+        """coordinator:C155 review (LOW): the release stage rewrites pins in its own checkouts; a .csproj or
+        Directory.Packages.props that is a link (or under a linked folder) would carry the write outside the repository."""
+        root = Path(self.tmp.name)
+        outside = root / "outside"
+        (outside / "Lib").mkdir(parents=True)
+        pinned = '<Project><ItemGroup><PackageReference Include="Up.Lib" Version="0.0.1.1" /></ItemGroup></Project>'
+        (outside / "Lib" / "Lib.csproj").write_text(pinned)
+        (outside / "Directory.Packages.props").write_text(pinned.replace("PackageReference", "PackageVersion"))
+        repo = root / "repo"
+        (repo / "Own").mkdir(parents=True)
+        (repo / "Own" / "Own.csproj").write_text(pinned)
+        (repo / "Linked.csproj").symlink_to(outside / "Lib" / "Lib.csproj")
+        (repo / "Directory.Packages.props").symlink_to(outside / "Directory.Packages.props")
+        (repo / "Folder").symlink_to(outside / "Lib", target_is_directory=True)
+        changed = self.train.pin_train_versions(repo, {"Up.Lib": "0.0.2.1"})
+        self.assertEqual(changed, [("Own/Own.csproj", "Up.Lib", "0.0.1.1", "0.0.2.1")])
+        self.assertEqual((outside / "Lib" / "Lib.csproj").read_text(), pinned)
+        self.assertIn('Version="0.0.1.1"', (outside / "Directory.Packages.props").read_text())
+
     def test_a_dry_run_names_nothing_for_merryn_and_a_refused_release_is_only_a_warning(self):
         from unittest.mock import patch
         import contextlib, io
         self.train.PLAN.parent.mkdir(parents=True, exist_ok=True)
         out = Path(self.tmp.name) / "github_output"
-        self.train.PLAN.write_text(json.dumps(self.live_plan(dry_run=True, promoted=[])))
-        with patch.dict(os.environ, GITHUB_OUTPUT=str(out), REPOS_TOKEN="t0ken", MERRYN_URL=""):
+        self.train.write_trusted_plan(self.live_plan(dry_run=True, promoted=[]))
+        with patch.dict(os.environ, GITHUB_OUTPUT=str(out), REPOS_TOKEN="t0ken", MERRYN_URL="", **self.record_env(True)):
             self.train.cmd_record()
         self.assertFalse(out.exists() and "merryn-release" in out.read_text())
 
         def refused(request, timeout=None):
             raise self.train.urllib.error.HTTPError(request.full_url, 422, "exists", {}, None)
 
-        self.train.PLAN.write_text(json.dumps(self.live_plan()))
+        self.train.write_trusted_plan(self.live_plan())
         log = io.StringIO()
-        with patch.dict(os.environ, GITHUB_OUTPUT=str(out), REPOS_TOKEN="t0ken", MERRYN_URL=""), \
+        with patch.dict(os.environ, GITHUB_OUTPUT=str(out), REPOS_TOKEN="t0ken", MERRYN_URL="", **self.record_env()), \
                 patch.object(self.train.urllib.request, "urlopen", refused), contextlib.redirect_stdout(log):
             self.train.cmd_record()   # does not raise
         self.assertIn("no GitHub release for train/0.1.2531.40112 (422)", log.getvalue())
@@ -493,7 +566,7 @@ class Unit(unittest.TestCase):
         self.train.PLAN.write_text(json.dumps(plan))
         out = io.StringIO()
         with contextlib.redirect_stdout(out):
-            self.train.cmd_record()
+            self.train.cmd_summary()
         text = out.getvalue()
         self.assertIn("| H (host) | yes | consumes 1 package(s) in this train: A.Lib | A.Lib | test:T1 |", text)
         self.assertIn("| Q (host) | no | unchanged; consumes nothing in this train | — | — |", text)
@@ -701,7 +774,7 @@ class Unit(unittest.TestCase):
         self.train.PLAN.write_text(json.dumps(plan))
         out = io.StringIO()
         with contextlib.redirect_stdout(out):
-            self.train.cmd_record()
+            self.train.cmd_summary()
         text = out.getvalue()
         self.assertIn("Promoted (main fast-forwarded, tagged `train/0.0.9.1`): A, B.", text)
         self.assertIn("`release` moved while the train ran", text)
@@ -769,7 +842,7 @@ class Unit(unittest.TestCase):
         self.train.PLAN.write_text(json.dumps(plan))
         out = io.StringIO()
         with contextlib.redirect_stdout(out):
-            self.train.cmd_record()
+            self.train.cmd_summary()
         text = out.getvalue()
         self.assertIn("Repositories: 3 considered, 2 in this train. Packages: 4 considered, 2 in this train;", text)
         self.assertIn("| A.Lib | changed since train/0.0.8.1: A.Lib/Class.cs | 0.0.9.1 | — |", text)
@@ -830,7 +903,7 @@ class Unit(unittest.TestCase):
         self.train.PLAN.write_text(json.dumps(plan))
         out = io.StringIO()
         with contextlib.redirect_stdout(out):
-            self.train.cmd_record()
+            self.train.cmd_summary()
         self.assertIn("refused although `release` did not move** (branch protection or the token's rights?); main took "
                       "them: A.", out.getvalue())
         self.assertNotIn("moved while the train ran", out.getvalue())
@@ -1790,6 +1863,8 @@ class EndToEnd(Fixture):
         self.assertIn("WARNING Down: main (", plan.stdout)
         build = self.train("build")
         self.assertEqual(build.returncode, 0, build.stdout)
+        verify = self.train("verify")                                 # the release job verifies a dry run too
+        self.assertEqual(verify.returncode, 0, verify.stdout)
         record = self.train("record")
         self.assertEqual(record.returncode, 0, record.stdout)
         self.assertIn("Overrides (dry run only): `Down=lane`.", record.stdout)
@@ -2565,7 +2640,7 @@ class Boundary(unittest.TestCase):
         def commands(job):
             return [st["run"].split("train.py\" ", 1)[1].strip() for st in steps(job) if "train.py\" " in str(st.get("run", ""))]
         self.assertEqual(commands("source"), ["split", "source", "seal-handoff"])
-        self.assertEqual(commands("train"), ["unseal-handoff", "plan", "build", "discover", "seal-build"])
+        self.assertEqual(commands("train"), ["unseal-handoff", "plan", "build", "discover", "summary", "seal-build"])
         self.assertEqual(commands("release"), ["intake", "verify", "publish", "promote", "promote-only", "record"])
         for job in ("source", "release"):
             text = json.dumps(steps(job))
@@ -2605,6 +2680,23 @@ class Boundary(unittest.TestCase):
         gate = next(st for st in self.jobs["frontend-gates"]["steps"] if st.get("name") == "Extract the archived tree")
         self.assertIn("FRONTEND_DIGEST", gate["run"])
         self.assertEqual(self.jobs["frontend-gates"]["env"]["FRONTEND_DIGEST"], "${{ matrix.frontend.digest }}")
+
+    def test_the_release_job_acts_on_none_of_the_build_job_s_outputs_but_its_digest(self):
+        """coordinator:C155 review: build code can write the build job's outputs. Verify runs whatever they say (and fails
+        when they disagree with the plan), publish and promote follow verify's own selection, and the release job's
+        version is never the build's."""
+        release = self.jobs["release"]
+        steps = {st.get("id") or st.get("name"): st for st in release["steps"]}
+        self.assertNotIn("needs.train.outputs", release["outputs"]["version"])
+        self.assertNotIn("needs.train.outputs", steps["verify"]["if"])
+        self.assertEqual(steps["verify"]["env"]["TRAIN_BUILD_SELECTED"], "${{ needs.train.outputs.selected }}")
+        for name in ("Publish", "promote"):
+            self.assertIn("steps.verify.outputs.selected != ''", steps[name]["if"], name)
+            self.assertNotIn("needs.train.outputs", steps[name]["if"], name)
+        # Only the digest (to check the archive) and, in verify, the outputs it compares with the plan.
+        used = sorted(st.get("id") or st.get("name") or st.get("uses") for st in release["steps"]
+                      if "needs.train.outputs" in json.dumps(st))
+        self.assertEqual(used, ["actions/download-artifact@v4", "intake", "verify"])
 
     def test_unseal_refuses_a_replaced_archive_and_any_member_but_the_expected_files(self):
         work = self.root / "w"
@@ -2685,6 +2777,7 @@ class Boundary(unittest.TestCase):
             self.assertNotIn("GIT_CONFIG_PARAMETERS", env)
             self.assertNotIn("GIT_DIR", env)
             self.assertIn("credential.helper=", args)
+            self.assertIn("http.followRedirects=false", args)          # the header goes nowhere the server points on to
             self.assertIn(f"http.extraHeader=AUTHORIZATION: basic {self.train.basic_auth('t')}", args)
             # A command that talks to no server never carries it.
             with patch.dict(os.environ, REPOS_TOKEN="t"):
@@ -2879,6 +2972,82 @@ class StageBoundary(Fixture):
     def test_a_stamp_or_label_the_source_stage_did_not_read_is_refused(self):
         self.two_live()
         self.refused(lambda s: s.update(revision=s["revision"] + 1), "is not the source stage's")
+
+    def forge(self, state):
+        """The review's attack on record, as build code can write it into plan.json: a live train that promoted a
+        repository outside the manifest (and Up) and stranded Down, at a version of its own."""
+        state.update(dry_run=False, version="9.9.9999.1", stranded=[{"repo": "Down", "base": "0" * 40, "sha": "0" * 40,
+                                                                     "reason": "x"}],
+                     promoted=["meshent/any-repo-the-pat-can-write", "Up"])
+
+    def record_against_catch(self):
+        """Run record with the GitHub API, the server URL and Merryn all at a catch server. Returns (requests, outputs)."""
+        seen, port = catch_server(self)
+        out = self.root / "github_output"
+        saved = dict(self.feed_env)
+        self.feed_env.update(GITHUB_API_URL=f"http://127.0.0.1:{port}", GITHUB_SERVER_URL=f"http://127.0.0.1:{port}",
+                             MERRYN_URL=f"http://127.0.0.1:{port}/merryn", MERRYN_TOKEN="c155-merryn-token",
+                             REPOS_TOKEN="c155-secret-token", GITHUB_OUTPUT=str(out), TRAIN_JOB_STATUS="success")
+        try:
+            done = self.train("record")
+        finally:
+            self.feed_env.clear()
+            self.feed_env.update(saved)
+        self.assertEqual(done.returncode, 0, done.stdout)
+        self.assertNotIn("c155-secret-token", done.stdout)
+        return seen, out.read_text() if out.exists() else ""
+
+    def forged_plan(self, edit=None):
+        plan = self.root / "train/plan.json"
+        state = json.loads(plan.read_text())
+        self.forge(state)
+        if edit:
+            edit(state)
+        plan.write_text(json.dumps(state))
+
+    def test_record_acts_on_no_build_plan_when_verify_was_skipped(self):
+        """Build code can skip verify (the old workflow ran it only when the build's own selected output was set) and
+        leave its plan for record: no GitHub release, no Merryn record, no merryn-release output."""
+        self.two_live()
+        self.forged_plan()
+        seen, outputs = self.record_against_catch()
+        self.assertEqual(seen, [], "record acted on the build's plan")
+        self.assertNotIn("merryn-release", outputs)
+
+    def test_record_acts_on_no_build_plan_when_verify_failed(self):
+        self.two_live()
+        self.forged_plan(lambda s: s.update(revision=s["revision"] + 1))
+        verify = self.train("verify")
+        self.assertNotEqual(verify.returncode, 0, verify.stdout)
+        seen, outputs = self.record_against_catch()
+        self.assertEqual(seen, [], "record acted on the build's plan")
+        self.assertNotIn("merryn-release", outputs)
+
+    def test_a_plan_that_claims_a_live_train_under_a_dry_run_dispatch_sends_nothing(self):
+        self.two_live()
+        self.feed_env["TRAIN_DRY_RUN"] = "true"                         # the dispatch is a dry run
+        self.forged_plan()                                              # the build's plan says dry_run: false
+        verify = self.train("verify")
+        self.assertNotEqual(verify.returncode, 0, verify.stdout)
+        self.assertIn("the build's dry-run flag is not this run's", verify.stdout)
+        seen, outputs = self.record_against_catch()
+        self.assertEqual(seen, [], "record acted on the build's plan")
+        self.assertNotIn("merryn-release", outputs)
+
+    def test_a_package_whose_nuspec_names_no_commit_is_refused(self):
+        state = self.two_live()
+        package = self.root / "train/feed" / f"Up.Lib.{state['version']}.nupkg"
+        with zipfile.ZipFile(package) as z:
+            entries = {i.filename: z.read(i.filename) for i in z.infolist()}
+        nuspec = next(n for n in entries if n.endswith(".nuspec") and "/" not in n)
+        text = entries[nuspec].decode("utf-8")
+        self.assertIn(' commit="', text)
+        import re
+        entries[nuspec] = re.sub(r'\s+commit="[^"]*"', "", text).encode("utf-8")
+        with zipfile.ZipFile(package, "w", zipfile.ZIP_DEFLATED) as z:
+            for name, data in entries.items():
+                z.writestr(name, data)
+        self.refused(lambda s: None, "its nuspec names no commit")
 
     def test_a_package_file_that_is_not_its_nuspec_is_refused(self):
         state = self.two_live()

@@ -215,9 +215,26 @@ carries the token to the catch server.
 **Rollout, owner-provisioned.** The build job restores private packages with the caller's `GITHUB_TOKEN`, so (a) the
 caller grants `permissions: { contents: read, packages: read }` on each job that calls this workflow, and (b) every
 private package in the restore graph grants the caller repository read access ("Manage Actions access"). Without
-either, the build's restore fails and nothing is published. A package the registry cannot link needs a
-`package-owners` entry in the manifest. Qualify with a dry run of the caller pointed at the new workflow sha, then the
-frontends call of a live train (it exercises the workflow-level concurrency group with a second call in one caller run).
+either, the build's restore fails and nothing is published. Without (a) the run does not start at all: GitHub fails it
+with "nested job 'train' is requesting 'packages: read', but is only allowed 'packages: none'". A package the registry
+cannot link needs a `package-owners` entry in the manifest.
+
+Activation order, each step on the owner's go, because callers pin `@main` and the merge itself activates the workflow:
+1. the caller's change granting `packages: read` on its `train` and `frontends` call jobs reaches the branch the train
+   runs from (harmless on the workflow before this change);
+2. the package-access inventory is complete: every private package in the restore graph grants the caller repository
+   Actions read access;
+3. a dry run of the caller pinned to the new workflow sha passes;
+4. only then the merge. The frontends call of the next live train then qualifies the workflow-level concurrency group.
+
+**The record acts only on what the release job verified.** The build's `plan.json` reaches the release job, and build
+code writes it (and the build job's outputs). `record` therefore acts only on a plan that verify, promote or promote-only
+wrote in that job, marked by its SHA-256 under `release/`, which the build archive cannot carry: the GitHub releases
+(manifest repositories this job promoted, under the manifest's organization), the `merryn-release` output and the Merryn
+record. The run's dry-run flag is the dispatch input, never a plan's. Without such a plan, `record` writes a summary from
+the source record and nothing else; the build job writes its own (unverified) summary on its own page. Verify runs
+whatever the build's outputs say, fails when its `selected` or `version` output disagrees with its plan or its frontends
+with the source stage's, and publish and promote follow verify's own selection. Item keys come from the source stage.
 
 #### When `release` moves while the train runs (coordinator:C44, from train 0.0.2474.11566)
 

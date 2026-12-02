@@ -171,7 +171,9 @@ permissions:
 jobs:
   train:
     # packages: read is the build job's only package authority (coordinator:C155): it restores the org's private
-    # packages with the run's own GITHUB_TOKEN, never with a secret. A reusable workflow cannot raise what the caller grants.
+    # packages with the run's own GITHUB_TOKEN, never with a secret. A reusable workflow cannot raise what the caller grants:
+    # without it the run fails at startup with "nested job 'train' is requesting 'packages: read', but is only allowed
+    # 'packages: none'".
     permissions:
       contents: read
       packages: read
