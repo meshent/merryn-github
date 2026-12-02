@@ -73,7 +73,8 @@ class Workflow(unittest.TestCase):
 
     def test_the_outcome_is_reported_after_the_train_whatever_it_was(self):
         report = self.jobs["merryn-report"]
-        self.assertEqual(sorted(report["needs"]), ["merryn-gate", "train"])
+        # After the frontend gates too, so a live train's report names a frontend only when its gate passed.
+        self.assertEqual(sorted(report["needs"]), ["frontend-gates", "merryn-gate", "train"])
         self.assertIn("always()", report["if"])
         self.assertIn("needs.merryn-gate.result == 'success'", report["if"])
 
@@ -172,9 +173,6 @@ class Gate(unittest.TestCase):
         self.assertEqual(code, 0, out)
 
 
-if __name__ == "__main__":
-    unittest.main(verbosity=2)
-
 
 class NoRepositorySecret(unittest.TestCase):
     """The owner, 2026-12-01: the train is managed through Merryn's MCP, not in the repository's settings."""
@@ -183,3 +181,60 @@ class NoRepositorySecret(unittest.TestCase):
         call = workflow()[True]["workflow_call"]
         self.assertNotIn("merryn-train-token", call.get("secrets", {}))
         self.assertNotIn("MERRYN_TRAIN_TOKEN", WORKFLOW.read_text(encoding="utf-8"))
+
+
+def load_report(work):
+    run = next(s for s in workflow()["jobs"]["merryn-report"]["steps"] if s.get("name") == "Report the run to Merryn")["run"]
+    script = run.split("<<'MERRYN_REPORT_PY'\n", 1)[1].rsplit("MERRYN_REPORT_PY", 1)[0]
+    path = Path(work) / "merryn_report.py"
+    path.write_text(script, encoding="utf-8")
+    spec = importlib.util.spec_from_file_location("merryn_report", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+class Report(unittest.TestCase):
+    """2026-12-02: a live train's report carries what it shipped, so Merryn records the release and its tickets."""
+
+    SHIPPED = {"version": "0.1.2531.40112", "ref": "release", "repos": [
+        {"repo": "o/Lib", "sha": "a" * 40, "tag": "train/0.1.2531.40112", "previousTag": "train/0.1.2530.1", "items": ["lib:L1"]},
+        {"repo": "o/Web.Vocab", "sha": "b" * 40, "tag": "train/0.1.2531.40112", "previousTag": None, "items": ["vocab:V1"], "frontend": True}],
+        "packages": [{"name": "Lib.Core", "version": "0.1.2531.40112", "repo": "o/Lib"}]}
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.report = load_report(self.tmp.name)
+        self.env = {"MERRYN_DISPATCH": "d1.secret", "GITHUB_RUN_ID": "77", "GITHUB_REPOSITORY": "o/platform",
+                    "TRAIN_RELEASE": json.dumps(self.SHIPPED)}
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def body(self, **env):
+        from unittest.mock import patch
+        with patch.dict(os.environ, {**self.env, **env}, clear=False):
+            return self.report.body()
+
+    def test_a_live_success_sends_the_version_repositories_and_packages(self):
+        body = self.body(TRAIN_CONCLUSION="success", FRONTEND_GATES="success")
+        self.assertEqual(body["conclusion"], "success")
+        self.assertEqual(body["version"], "0.1.2531.40112")
+        self.assertEqual([r["repo"] for r in body["repos"]], ["o/Lib", "o/Web.Vocab"])
+        self.assertEqual(body["repos"][0]["items"], ["lib:L1"])
+        self.assertEqual(body["packages"][0]["name"], "Lib.Core")
+        self.assertTrue(body["url"].endswith("/o/platform/actions/runs/77"))
+
+    def test_a_frontend_whose_gate_did_not_pass_is_left_out(self):
+        for gates in ("failure", "skipped", ""):
+            with self.subTest(gates=gates):
+                self.assertEqual([r["repo"] for r in self.body(TRAIN_CONCLUSION="success", FRONTEND_GATES=gates)["repos"]], ["o/Lib"])
+
+    def test_a_failed_run_or_a_dry_run_sends_only_its_outcome(self):
+        self.assertNotIn("version", self.body(TRAIN_CONCLUSION="failure"))
+        self.assertNotIn("repos", self.body(TRAIN_CONCLUSION="success", TRAIN_RELEASE=""))
+        self.assertNotIn("repos", self.body(TRAIN_CONCLUSION="success", TRAIN_RELEASE="not json"))
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

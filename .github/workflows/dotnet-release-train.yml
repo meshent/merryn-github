@@ -334,6 +334,7 @@ jobs:
       hosts-promoted: ${{ steps.promote.outputs.hosts-promoted || steps.promote-only.outputs.hosts-promoted }}
       frontends-matrix: ${{ steps.plan.outputs.frontends-matrix }}
       frontends-promotable: ${{ steps.promote.outputs.frontends-promotable }}
+      merryn-release: ${{ steps.record.outputs.merryn-release }}
     env:
       TRAIN_WORK: ${{ github.workspace }}/_train
       TRAIN_REF: ${{ inputs.ref }}
@@ -379,7 +380,9 @@ jobs:
                       fast-forwards (else a warning; the next plan reconciles), main fast-forwarded to what was built, tag
                       train/<version>; a repo that cannot be promoted is recorded as stranded, the rest still are, and the
                       command fails naming them
-            record    write the run summary and, when MERRYN_URL is set, POST the release record to it
+            record    write the run summary; on a live train, a GitHub release on each repository it tagged and the
+                      merryn-release output (what shipped, per repository) that merryn-report sends Merryn; when
+                      MERRYN_URL is set, POST the release record to it
 
             promote-only  (instead of plan..promote) finish a stranded promotion: TRAIN_VERSION names an already-published
                       train, TRAIN_PROMOTE lists repo=sha; every sha must be on TRAIN_REF (or main) with main its ancestor
@@ -398,6 +401,7 @@ jobs:
           import subprocess
           import sys
           import tempfile
+          import urllib.error
           import urllib.request
           import xml.etree.ElementTree as ET
           import zipfile
@@ -2059,6 +2063,13 @@ jobs:
               if os.environ.get("GITHUB_STEP_SUMMARY"):
                   with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as f:
                       f.write(text)
+              if not plan["dry_run"]:
+                  # Every repository this run tagged train/<version> gets a GitHub release on that tag, so the code of a
+                  # release is one link away and each pull request it shipped links back to it.
+                  for name in plan["promoted"]:
+                      github_release(plan, name)
+                  if plan.get("mode") != "promote-only":
+                      output("merryn-release", json.dumps(release_summary(plan), separators=(",", ":")))
               url = os.environ.get("MERRYN_URL", "")
               # A train that published and promoted is a release, and so is one whose only failure was stranding some
               # repositories (its packages are on the feed): the record names them. A dry run, a train that failed before
@@ -2083,6 +2094,66 @@ jobs:
                           log(f"Recorded in Merryn: HTTP {response.status}")
                   except Exception as error:  # the record is a report; a failure to file it must not fail a published train
                       log(f"::warning::Could not record the train in Merryn: {error}")
+
+
+          def full_name(plan, name):
+              return name if "/" in name else f"{plan['org']}/{name}"
+
+
+          def release_summary(plan):
+              """What this live train shipped, for the merryn-report job to send with the run's outcome: per repository its
+              owner/name, the commit, the train/<version> tag, the previous train tag and the item keys its commit messages
+              name since then. Promoted repositories first; the selected frontends follow flagged, since the caller promotes
+              them after its deploy (the report keeps them only when their gates passed). Packages with their versions."""
+              repos = []
+              for name in plan["promoted"]:
+                  repo = plan["repos"].get(name, {})
+                  repos.append({"repo": full_name(plan, name), "sha": repo.get("sha"), "tag": f"train/{plan['version']}",
+                                "previousTag": (repo.get("tag") or {}).get("tag"), "items": repo.get("items", [])})
+              for name in plan.get("frontends_selected", []):
+                  if name in plan["promoted"]:
+                      continue
+                  repo = plan["repos"].get(name, {})
+                  repos.append({"repo": full_name(plan, name), "sha": repo.get("sha"), "tag": f"train/{plan['version']}",
+                                "previousTag": (repo.get("tag") or {}).get("tag"), "items": repo.get("items", []), "frontend": True})
+              return {"version": plan["version"], "ref": plan["ref"], "repos": repos,
+                      "packages": [{"name": p["id"], "version": p["version"], **({"repo": full_name(plan, p["repo"])} if p.get("repo") else {})}
+                                   for p in plan.get("packages", [])]}
+
+
+          def github_release(plan, name):
+              """Best effort: a GitHub release on train/<version>, its notes GitHub's own list of the pull requests merged since
+              the previous train tag (each linked, and each pull request then shows the release), after the item keys the
+              commits name. A release that exists already (a re-run) or a token without the right is a warning, never a failure."""
+              token = os.environ.get("REPOS_TOKEN", "")
+              # Only against a real git host: a test fixture's repositories live at a file:// server.
+              if not token or not os.environ.get("GITHUB_SERVER_URL", "https://github.com").startswith("http"):
+                  return
+              repo = plan["repos"].get(name, {})
+              tag = f"train/{plan['version']}"
+              previous = (repo.get("tag") or {}).get("tag")
+              if not previous and checkout_dir(SRC, name).exists():
+                  try:
+                      previous = (latest_train_tag(checkout_dir(SRC, name), before=plan["version"]) or {}).get("tag")
+                  except TrainError:
+                      previous = None
+              items = repo.get("items", [])
+              body = {"tag_name": tag, "name": f"Train {plan['version']}", "generate_release_notes": True,
+                      "body": ("Items: " + ", ".join(items) + "\n") if items else ""}
+              if previous:
+                  body["previous_tag_name"] = previous
+              api = os.environ.get("GITHUB_API_URL", "https://api.github.com").rstrip("/")
+              request = urllib.request.Request(f"{api}/repos/{full_name(plan, name)}/releases", data=json.dumps(body).encode(),
+                                               method="POST", headers={"Authorization": f"Bearer {token}",
+                                                                       "Accept": "application/vnd.github+json",
+                                                                       "Content-Type": "application/json"})
+              try:
+                  with urllib.request.urlopen(request, timeout=30) as response:
+                      log(f"{name}: GitHub release {tag} ({response.status}).")
+              except urllib.error.HTTPError as error:
+                  log(f"::warning::{name}: no GitHub release for {tag} ({error.code}); the tag stands.")
+              except Exception as error:  # a release page is a convenience; the train already shipped
+                  log(f"::warning::{name}: no GitHub release for {tag} ({redact(str(error))}).")
 
 
           def output(key, value):
@@ -2183,8 +2254,10 @@ jobs:
         run: python3 "$RUNNER_TEMP/train.py" promote-only
 
       - name: Record
+        id: record
         if: ${{ always() }}
         env:
+          REPOS_TOKEN: ${{ secrets.repos-token }}
           TRAIN_JOB_STATUS: ${{ job.status }}
           TRAIN_RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
           MERRYN_URL: ${{ secrets.merryn-url }}
@@ -2273,7 +2346,7 @@ jobs:
   # The train manager: the run's outcome on the train in Merryn (best effort; the holder can always record it with
   # record_train_run). Only for a run Merryn verified, and not for the caller's promote-only follow-up call.
   merryn-report:
-    needs: [merryn-gate, train]
+    needs: [merryn-gate, train, frontend-gates]
     if: ${{ always() && needs.merryn-gate.result == 'success' && inputs.merryn-train != '' && inputs.promote-only == '' }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -2285,20 +2358,56 @@ jobs:
           MERRYN_TRAIN: ${{ inputs.merryn-train }}
           MERRYN_DISPATCH: ${{ inputs.merryn-dispatch }}
           TRAIN_CONCLUSION: ${{ needs.train.result }}
+          TRAIN_RELEASE: ${{ needs.train.outputs.merryn-release }}
+          FRONTEND_GATES: ${{ needs.frontend-gates.result }}
         run: |
-          python3 - <<'REPORT_PY'
-          import json, os, urllib.error, urllib.parse, urllib.request
-          e = lambda n: (os.environ.get(n) or "").strip()
-          train, token, api = e("MERRYN_TRAIN"), e("MERRYN_DISPATCH"), e("MERRYN_API").rstrip("/")
-          if train and token and api:
+          cat > "$RUNNER_TEMP/merryn_report.py" <<'MERRYN_REPORT_PY'
+          """The run's outcome on the train in Merryn, and on a live success what it shipped, so Merryn records the release:
+          per repository the commit, the train/<version> tag and the item keys its commits name since the previous train.
+          Frontends are kept only when their gates passed (the caller then promotes them). Best effort."""
+          import json
+          import os
+          import urllib.error
+          import urllib.parse
+          import urllib.request
+
+
+          def e(name):
+              return (os.environ.get(name) or "").strip()
+
+
+          def body():
               conclusion = {"success": "success", "failure": "failure"}.get(e("TRAIN_CONCLUSION"), "cancelled")
               url = f"{e('GITHUB_SERVER_URL') or 'https://github.com'}/{e('GITHUB_REPOSITORY')}/actions/runs/{e('GITHUB_RUN_ID')}"
+              out = {"token": e("MERRYN_DISPATCH"), "runId": e("GITHUB_RUN_ID"), "conclusion": conclusion, "url": url}
+              try:
+                  shipped = json.loads(e("TRAIN_RELEASE") or "null")
+              except ValueError:
+                  shipped = None
+              if conclusion == "success" and isinstance(shipped, dict) and shipped.get("version"):
+                  gated = e("FRONTEND_GATES") == "success"
+                  out["version"] = shipped["version"]
+                  out["repos"] = [r for r in shipped.get("repos", []) if gated or not r.get("frontend")]
+                  out["packages"] = shipped.get("packages", [])
+              return out
+
+
+          def main():
+              train, api = e("MERRYN_TRAIN"), e("MERRYN_API").rstrip("/")
+              if not (train and e("MERRYN_DISPATCH") and api):
+                  return
+              payload = body()
               req = urllib.request.Request(f"{api}/train-runs/{urllib.parse.quote(train, safe='')}/report", method="POST",
-                  data=json.dumps({"token": token, "runId": e("GITHUB_RUN_ID"), "conclusion": conclusion, "url": url}).encode(),
-                  headers={"Content-Type": "application/json"})
+                                           data=json.dumps(payload).encode(), headers={"Content-Type": "application/json"})
               try:
                   with urllib.request.urlopen(req, timeout=30) as res:
-                      print(f"Merryn: run recorded as {conclusion} ({res.status}).")
+                      print(f"Merryn: run recorded as {payload['conclusion']} ({res.status})"
+                            + (f", release {payload['version']} with {len(payload['repos'])} repositor(ies)." if "version" in payload else "."))
               except (urllib.error.URLError, OSError) as err:
                   print(f"::warning::Merryn did not take the run's outcome ({err}); the holder records it with record_train_run.")
-          REPORT_PY
+
+
+          if __name__ == "__main__":
+              main()
+          MERRYN_REPORT_PY
+          python3 "$RUNNER_TEMP/merryn_report.py"

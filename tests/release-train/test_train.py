@@ -383,6 +383,78 @@ class Unit(unittest.TestCase):
         self.assertIn("| Web.Vocab (frontend) | yes | release is ahead of main | — | vocab:V806 |", text)
         self.assertIn("Frontends: 1 considered, 1 gated in the frontend-gates job and promoted after the deploy.", text)
 
+    def live_plan(self, **extra):
+        return {"org": "o", "ref": "release", "version": "0.1.2531.40112", "dry_run": False, "repo_order": ["Lib"],
+                "repo_edges": {"Lib": []}, "selected": ["Lib"], "promoted": ["Lib", "Api"], "stranded": [],
+                "packages": [{"id": "Lib.Core", "version": "0.1.2531.40112", "repo": "Lib", "dependencies": []}],
+                "hosts": ["Api"], "hosts_selected": ["Api"], "frontends": ["Web.Vocab"], "frontends_selected": ["Web.Vocab"],
+                "repos": {"Lib": {"selected": True, "reason": "changed", "sha": "a" * 40, "items": ["lib:L1", "lib:L2"],
+                                  "tag": {"tag": "train/0.1.2530.9", "sha": "9" * 40}},
+                          "Api": {"selected": True, "reason": "consumes", "sha": "b" * 40, "items": [], "host": True, "tag": None},
+                          "Web.Vocab": {"selected": True, "reason": "ahead", "sha": "c" * 40, "items": ["vocab:V1"], "frontend": True,
+                                        "tag": {"tag": "train/0.1.2529.1", "sha": "8" * 40}}},
+                "decisions": {}, "ship": {}, **extra}
+
+    def test_a_live_train_names_what_it_shipped_for_merryn_and_releases_each_tagged_repository_on_github(self):
+        # 2026-12-02: Merryn's Releases screen listed one release of a month of trains, with no tickets. The run now hands
+        # merryn-report what it shipped (per repository its tag, commit and the item keys since the previous train), and
+        # every repository it tagged gets a GitHub release on that tag listing the pull requests since the previous one.
+        from unittest.mock import patch
+        self.train.PLAN.parent.mkdir(parents=True, exist_ok=True)
+        self.train.PLAN.write_text(json.dumps(self.live_plan()))
+        out = Path(self.tmp.name) / "github_output"
+        posted = []
+
+        class Response:
+            status = 201
+            def __enter__(self): return self
+            def __exit__(self, *a): return False
+
+        def urlopen(request, timeout=None):
+            posted.append((request.full_url, json.loads(request.data), dict(request.header_items())))
+            return Response()
+
+        with patch.dict(os.environ, GITHUB_OUTPUT=str(out), REPOS_TOKEN="t0ken", MERRYN_URL=""), \
+                patch.object(self.train.urllib.request, "urlopen", urlopen):
+            self.train.cmd_record()
+        summary = json.loads(out.read_text().split("merryn-release=", 1)[1])
+        self.assertEqual(summary["version"], "0.1.2531.40112")
+        self.assertEqual([(r["repo"], r.get("frontend", False)) for r in summary["repos"]],
+                         [("o/Lib", False), ("o/Api", False), ("o/Web.Vocab", True)])
+        lib = summary["repos"][0]
+        self.assertEqual((lib["sha"], lib["tag"], lib["previousTag"], lib["items"]),
+                         ("a" * 40, "train/0.1.2531.40112", "train/0.1.2530.9", ["lib:L1", "lib:L2"]))
+        self.assertEqual(summary["packages"], [{"name": "Lib.Core", "version": "0.1.2531.40112", "repo": "o/Lib"}])
+        # A GitHub release on each repository this run tagged (not the frontend: the caller promotes and tags it later).
+        self.assertEqual([url for url, _, _ in posted], ["https://api.github.com/repos/o/Lib/releases", "https://api.github.com/repos/o/Api/releases"])
+        url, body, headers = posted[0]
+        self.assertEqual(body["tag_name"], "train/0.1.2531.40112")
+        self.assertEqual(body["previous_tag_name"], "train/0.1.2530.9")
+        self.assertTrue(body["generate_release_notes"])
+        self.assertIn("lib:L1, lib:L2", body["body"])
+        self.assertNotIn("previous_tag_name", posted[1][1])
+
+    def test_a_dry_run_names_nothing_for_merryn_and_a_refused_release_is_only_a_warning(self):
+        from unittest.mock import patch
+        import contextlib, io
+        self.train.PLAN.parent.mkdir(parents=True, exist_ok=True)
+        out = Path(self.tmp.name) / "github_output"
+        self.train.PLAN.write_text(json.dumps(self.live_plan(dry_run=True, promoted=[])))
+        with patch.dict(os.environ, GITHUB_OUTPUT=str(out), REPOS_TOKEN="t0ken", MERRYN_URL=""):
+            self.train.cmd_record()
+        self.assertFalse(out.exists() and "merryn-release" in out.read_text())
+
+        def refused(request, timeout=None):
+            raise self.train.urllib.error.HTTPError(request.full_url, 422, "exists", {}, None)
+
+        self.train.PLAN.write_text(json.dumps(self.live_plan()))
+        log = io.StringIO()
+        with patch.dict(os.environ, GITHUB_OUTPUT=str(out), REPOS_TOKEN="t0ken", MERRYN_URL=""), \
+                patch.object(self.train.urllib.request, "urlopen", refused), contextlib.redirect_stdout(log):
+            self.train.cmd_record()   # does not raise
+        self.assertIn("no GitHub release for train/0.1.2531.40112 (422)", log.getvalue())
+        self.assertIn("merryn-release=", out.read_text())
+
     def test_a_host_is_in_the_train_when_it_consumes_an_in_train_package_or_its_ref_is_ahead_of_main(self):
         host = {"ref": "release", "tag": {"tag": "train/0.0.9.1"},
                 "consumes": ["meshNet.Commerce", "meshNet.Networks", "meshNet.Shares", "meshNet.Users", "meshNet.Common"]}
