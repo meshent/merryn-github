@@ -2114,7 +2114,8 @@ jobs:
                   if name in plan["promoted"]:
                       continue
                   repo = plan["repos"].get(name, {})
-                  repos.append({"repo": full_name(plan, name), "sha": repo.get("sha"), "tag": f"train/{plan['version']}",
+                  # No tag yet: the caller's promote-only run tags it after the deploy, and may not.
+                  repos.append({"repo": full_name(plan, name), "sha": repo.get("sha"), "tag": None,
                                 "previousTag": (repo.get("tag") or {}).get("tag"), "items": repo.get("items", []), "frontend": True})
               return {"version": plan["version"], "ref": plan["ref"], "repos": repos,
                       "packages": [{"name": p["id"], "version": p["version"], **({"repo": full_name(plan, p["repo"])} if p.get("repo") else {})}
