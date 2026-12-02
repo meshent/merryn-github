@@ -60,8 +60,9 @@ granted in one subscription, and a bundle pointing elsewhere is a mistake, not a
 
 ## `dotnet-release-train.yml`: one train for every package repository
 
-Builds, tests and publishes every package repository of a tenant in **one job**: one runner, one `setup-dotnet`, one
-warm NuGet cache, and no per-job minute rounding. The order comes from the code, not from a list someone keeps: the
+Builds, tests and publishes every package repository of a tenant in **one build job** (one runner, one `setup-dotnet`,
+one warm NuGet cache), between a trusted source job and a trusted release job that hold the tokens and run no
+repository code (see "Three jobs, one boundary" below). The order comes from the code, not from a list someone keeps: the
 train reads every `.csproj` in the manifest's repositories, and a `PackageReference` to a package that another
 manifest repository produces counts as an edge. Repositories are sorted on those edges, then the projects inside each
 one. A cycle fails the run and names the cycle.
@@ -169,6 +170,13 @@ permissions:
   contents: read
 jobs:
   train:
+    # packages: read is the build job's only package authority (coordinator:C155): it restores the org's private
+    # packages with the run's own GITHUB_TOKEN, never with a secret. A reusable workflow cannot raise what the caller grants:
+    # without it the run fails at startup with "nested job 'train' is requesting 'packages: read', but is only allowed
+    # 'packages: none'".
+    permissions:
+      contents: read
+      packages: read
     uses: meshent/merryn-github/.github/workflows/dotnet-release-train.yml@main
     with:
       manifest: release-train.json
@@ -179,6 +187,39 @@ jobs:
       repos-token: ${{ secrets.MESHENT_CI_PAT }}
       packages-token: ${{ secrets.MESHENT_CI_PAT }}
 ```
+
+**Three jobs, one boundary (coordinator:C155).** The train used to be one job that ran every repository's build code
+(MSBuild targets, tests, npm scripts) and then pushed with the org token from those same checkouts, so build code could
+rewrite a checkout's `.git/config` (`url.<x>.insteadOf`, a `pushurl`, `http.*`, `credential.*`) and have the token sent
+anywhere. It is now:
+
+- **`source`** (trusted, `repos-token`): validates the manifest (its `org` must be the caller's own organization, every
+  name a plain repository name; those `<server>/<org>/<repo>.git` URLs are the only destinations any token-carrying git
+  command may name), cuts the split, fetches each repository into a bare repository of its own, resolves the immutable
+  shas and reads the stamp, and hands the build job one git bundle per repository, sealed: the archive's SHA-256 and the
+  record of every sha and the stamp are its job outputs. It archives each riding frontend for its gate, with its digest.
+  It runs no file of any repository.
+- **`train`** (the build: **no secret**; its own `GITHUB_TOKEN` with `contents: read` and `packages: read`): checks the
+  handoff's digest, then plans, builds, tests and packs from the bundles, and for `promote-only` discovers each
+  repository's package ids. Everything that executes repository code runs here. Its output (`plan.json`, the local feed,
+  `discovery.json`) leaves as one sealed archive whose SHA-256 is its job output.
+- **`release`** (trusted, both tokens): takes that archive only when its digest matches, and as data. `verify` checks it
+  against the source record (run, ref, stamp, every base sha) and the package registry, validates and stages every
+  package (file name, nuspec id and version, the stamp, in-train dependencies, the label), then fetches each selected
+  repository fresh by URL and rebuilds the train's own commits there (train commits are dated at the stamp, so the same
+  change on the same parent is the same commit), and requires each to be the commit the build packed and tested.
+  `publish` pushes only what it staged, from an empty folder; `promote` and `promote-only` push only from its own
+  repositories. Every token-carrying git command runs with no system or global config, from a repository whose
+  `.git/config` holds nothing but what `git init` wrote (`check_clean_git`), to exactly one approved URL. A trusted job
+  refuses to run any `dotnet` command but `dotnet nuget push`. A dry run verifies too and pushes nothing.
+
+**Package ownership.** A package is published only from the repository that owns it: the one GitHub Packages links it
+to. A package the registry has never seen (its first train) or holds unlinked needs the caller's exact declaration in
+the manifest, `"package-owners": { "<package id>": "<repo>" }`; a declaration never overrides a registry link.
+
+Serialization moved with the split: the `release-train-<project>` concurrency group is the whole workflow's, so a
+second run cannot read the heads between this run's build and its promotion. A caller must not put its call of this
+workflow in a group of the same name.
 
 While `dry-run` is true (the default until the first real train), the run stops after packing. It uploads the local
 feed as the artifact `release-train-<version>` and publishes and promotes nothing. Rehearse a proposal with a dry run,
@@ -194,8 +235,8 @@ then dispatch it with `dry-run: false` once the owner says yes.
 | `dry-run` | build, test and pack only, then upload the local feed; default `true` |
 | `override` | run even when the org variable `ACTIONS_BUDGET_STATE` is `hard`. The train runs at `soft`; at `hard` only an override runs |
 | `dotnet-version` | default `10.0.x` |
-| secret `repos-token` | reads every manifest repository; on a live train also pushes `main` and `train/*` tags |
-| secret `packages-token` | `read:packages` for restore; on a live train also `write:packages` |
+| secret `repos-token` | the source job reads every manifest repository with it; on a live train the release job also pushes `main` and `train/*` tags. Never reaches the build job |
+| secret `packages-token` | the release job reads the package registry and the feed with it, and on a live train pushes the packages (`write:packages`). Never reaches the build job, which restores with the run's own `GITHUB_TOKEN` (the caller grants `packages: read`; each private package must grant the caller repository read access in its "Manage Actions access") |
 | secret `dispatch-token` | accepted and unused: the caller deploys, once, from `hosts-promoted` |
 | secrets `merryn-url`, `merryn-token` | when set, a live train that published and promoted POSTs its release record (version, repos with their commits and the item keys found in their commit messages since the last tag, packages, run URL) to `merryn-url` with the token as a bearer. A failed POST warns and never fails a published train |
 | `merryn-api`, `merryn-project`, `merryn-train`, `merryn-dispatch`, `require-merryn-train` | the train manager's gate (below): `dispatch_train` passes `merryn-api`, `merryn-train` and `merryn-dispatch`; no secret. `merryn-project` names the concurrency group (`release-train-<project>`, the repository owner when empty) |
@@ -254,10 +295,10 @@ through `bash` in the frontend's tree (so `test/*.test.mjs` expands). The defaul
 train reads, so it never owns or consumes a package. It is in the train when its ref has commits `main` lacks. While
 `main` has commits the ref lacks (a hand promotion through a merge PR leaves one: merge `main` into the ref once) the
 train leaves the frontend out with a warning, dry run or live, and everything else still ships: a frontend publishes
-nothing and nothing depends on it. The train job never runs a frontend's gate, because the gate runs the
-repository's scripts and every npm dependency's install script, and that job holds the tokens: the plan archives each
-selected frontend at its sha, and the `frontend-gates` job (one runner per frontend, `permissions: {}`, no secret)
-runs the gate on that archive, on a dry run too, with Node from the frontend's `.nvmrc` when it has one (else
+nothing and nothing depends on it. No train job runs a frontend's gate, because the gate runs the repository's
+scripts and every npm dependency's install script: the source job archives each riding frontend at its sha (the
+archive's SHA-256 goes in its matrix row), and the `frontend-gates` job (one runner per frontend, `permissions: {}`, no
+secret) checks that digest and runs the gate on that archive, on a dry run too, with Node from the frontend's `.nvmrc` when it has one (else
 `node-version`), and adds a passed or failed line to the run summary. The train does **not** promote a frontend either: `frontends-ready`
 names them, at the archived sha, only when every gate passed and the train promoted every repository and host it
 selected. The gates are all or nothing: one failed gate holds back every frontend of that train, while the API it already
@@ -302,7 +343,7 @@ gate jobs add their results to it.
 **Done** means the run is green. On a live train that also means the summary lists every package at the one stamp
 (each on its project's line) and every selected repository promoted. The tag `train/<version>` exists in each one, and its `main` equals `ref`.
 
-The train is one job in one concurrency group per project (`release-train-<merryn-project>`, per organization when
+The whole workflow is in one concurrency group per project (`release-train-<merryn-project>`, per organization when
 the caller names no project), with `cancel-in-progress: false`: a killed publish would strand half a train on the feed,
 and a second dispatch waits for the first instead of racing it.
 

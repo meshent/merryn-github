@@ -163,6 +163,79 @@ Phases, in the one job:
 8. **Record.** Write the train summary (repos, packages and versions, items) to the run summary and `POST` it to
    Merryn as a release (the `list_releases` record FEAT-0114 added; today it is empty for meshNet).
 
+#### The stage boundary: no repository code where a token is (coordinator:C155, 2026-12-02)
+
+The "one job" above was the original design. Its flaw: the build step ran every repository's own code (MSBuild targets,
+test code) in the checkouts under `_train/src/<repo>`, and the promote step later pushed from those same checkouts with
+`-c http.extraHeader=AUTHORIZATION: basic <org PAT>`. Build code could write the checkout's `.git/config`
+(`url.<x>.insteadOf`, which `-c` cannot override, a `pushurl`, `http.*`, `credential.*`) and redirect where the header
+went; it also ran beside `PACKAGES_TOKEN`, which callers map to the same PAT. C149 closed the LFS and hook routes only.
+The owner approved isolation (`q-coordinator-approve-an-isolated-release-train-build-and-priv`), read-only package
+access for the build (`q-coordinator-confirm-read-only-package-access-for-the-isolate`), and the registry as the
+ownership source with an exact caller declaration as the fallback (`q-coordinator-choose-the-trusted-package-ownership-source-for`);
+decision docs `2026-11-28-c155-release-stage-isolation.md` and `2026-11-30-c155-offline-artifact-boundary.md` in
+meshNet.Docs. The train is now three jobs:
+
+1. **source** (trusted: `repos-token`, a fresh runner, the reusable workflow's own script). Validates the manifest
+   against the caller's organization and plain repository names, which become the only approved destinations. Cuts the
+   split. Fetches each repository into a bare repository of its own (its ref, `main`, the `train/*` tags), resolves the
+   full shas, reads the stamp, and hands the build job one git bundle per repository plus the manifest and
+   `source.json`, sealed in one tar whose SHA-256, like the record itself, is a job output no later job can change.
+   Archives each riding frontend for its gate, with the archive's digest in the matrix row. Runs no file of any
+   repository. For `promote-only` it resolves the commit each manifest repository is read at.
+2. **train**, the build (no secret; the run's own `GITHUB_TOKEN` with `contents: read` and `packages: read`). Checks the
+   handoff's digest and clones from the bundles. Plan, build, test, pack, and `promote-only`'s package discovery (which
+   needs MSBuild) all run here. Its `plan.json`, local feed and `discovery.json` leave sealed, with the digest as its
+   output.
+3. **release** (trusted: both tokens, a fresh runner). Takes the build's archive only at that digest, extracting only
+   `plan.json`, `discovery.json` and `feed/*.nupkg`, and treats them as data. `verify` refuses, before anything is
+   published or pushed: another run, ref, stamp or dry-run flag than the source record's; a base sha that is not the
+   one the source job resolved; a package whose id the registry links to another repository (or that neither the
+   registry nor the manifest's `package-owners` places); a file whose name, nuspec id or version disagree or that does
+   not carry the stamp; an in-train dependency on another version; a label that does not follow. It then fetches each
+   selected repository fresh by URL and rebuilds the train's commits itself (reconcile merge and pin commit, dated at
+   the stamp, so the same change on the same parent is the same commit) from the source record, the validated versions
+   and the feed, and requires them to be the commits the build packed and tested and that each nuspec names (on a dry
+   run, the same pins). `publish` pushes only the packages `verify` staged, from an empty folder. `promote` and
+   `promote-only` push only from the release job's own repositories. A trusted job refuses every `dotnet` command but
+   `dotnet nuget push`.
+
+Every git command that carries the token (`clone`, `fetch`, `push`, `ls-remote`) names exactly one approved URL (never a
+remote such as `origin`), runs with `GIT_CONFIG_NOSYSTEM=1`, `GIT_CONFIG_GLOBAL=/dev/null` and no inherited `GIT_*`
+variable, resets `credential.helper`, and first checks the repository it runs in (`check_clean_git`): a plain `.git`
+directory or a bare repository this stage created, no alternates or worktree config, and nothing in its config beyond
+what `git init` writes. Every other git command runs without the header. Serialization moved to a workflow-level
+concurrency group, since a job-level one cannot hold across three jobs.
+
+`StageBoundary.test_build_code_that_rewrites_git_config_cannot_redirect_the_promotion` is the item's test: a host whose
+build appends an `insteadOf` and a `pushurl` to its checkout's `.git/config`, pointing at a local catch server; the
+promotion reaches only the real remote and the catch server sees nothing. On the one-job workflow it fails: the push
+carries the token to the catch server.
+
+**Rollout, owner-provisioned.** The build job restores private packages with the caller's `GITHUB_TOKEN`, so (a) the
+caller grants `permissions: { contents: read, packages: read }` on each job that calls this workflow, and (b) every
+private package in the restore graph grants the caller repository read access ("Manage Actions access"). Without
+either, the build's restore fails and nothing is published. Without (a) the run does not start at all: GitHub fails it
+with "nested job 'train' is requesting 'packages: read', but is only allowed 'packages: none'". A package the registry
+cannot link needs a `package-owners` entry in the manifest.
+
+Activation order, each step on the owner's go, because callers pin `@main` and the merge itself activates the workflow:
+1. the caller's change granting `packages: read` on its `train` and `frontends` call jobs reaches the branch the train
+   runs from (harmless on the workflow before this change);
+2. the package-access inventory is complete: every private package in the restore graph grants the caller repository
+   Actions read access;
+3. a dry run of the caller pinned to the new workflow sha passes;
+4. only then the merge. The frontends call of the next live train then qualifies the workflow-level concurrency group.
+
+**The record acts only on what the release job verified.** The build's `plan.json` reaches the release job, and build
+code writes it (and the build job's outputs). `record` therefore acts only on a plan that verify, promote or promote-only
+wrote in that job, marked by its SHA-256 under `release/`, which the build archive cannot carry: the GitHub releases
+(manifest repositories this job promoted, under the manifest's organization), the `merryn-release` output and the Merryn
+record. The run's dry-run flag is the dispatch input, never a plan's. Without such a plan, `record` writes a summary from
+the source record and nothing else; the build job writes its own (unverified) summary on its own page. Verify runs
+whatever the build's outputs say, fails when its `selected` or `version` output disagrees with its plan or its frontends
+with the source stage's, and publish and promote follow verify's own selection. Item keys come from the source stage.
+
 #### When `release` moves while the train runs (coordinator:C44, from train 0.0.2474.11566)
 
 Lanes merge into `release` continuously, so a merge landing between plan and promote is the common case, not an edge

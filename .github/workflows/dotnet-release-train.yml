@@ -1,8 +1,22 @@
-# Reusable: the release train. One run, one job, every repository in a manifest, in dependency order, one version stamp
-# for the packages that changed.
+# Reusable: the release train. One run, every repository in a manifest, in dependency order, one version stamp for the
+# packages that changed.
 #
 # Call it from a thin wrapper in the tenant's aggregator repository (see README.md), dispatched only: each release is
-# proposed and runs on the owner's yes, never on a schedule. The job:
+# proposed and runs on the owner's yes, never on a schedule.
+#
+# Three jobs and one boundary (coordinator:C155): no repository's code ever runs where a token is.
+#   source   (trusted: repos-token) validates the manifest, splits, fetches every repository into a bare repository of its
+#            own at the immutable sha its ref names, reads the stamp, and hands the build sealed git bundles (digest and
+#            record in its job outputs). It runs no file of any repository.
+#   train    (the build: no secret, GITHUB_TOKEN with contents and packages read) runs plan, build (and promote-only's
+#            package discovery) from those bundles: every MSBuild evaluation, restore, build, test and pack. Its output
+#            leaves sealed, its digest in its job outputs.
+#   release  (trusted: both tokens) takes the build's output as data: verify checks it against the source record and the
+#            package registry, stages the packages it validated, rebuilds the train's commits in repositories it fetched
+#            itself and requires them to be the build's; then publish, promote (or promote-only) and record. Every
+#            token-carrying git runs with no system or global config, from a repository whose config holds only what
+#            `git init` wrote, to one approved URL.
+# The steps, wherever they run:
 #
 #   plan     clones every manifest repository at `ref` (default `release`), reads every .csproj, and sorts the
 #            repositories (then the projects inside each) by their package edges: a PackageReference to a package
@@ -41,14 +55,15 @@
 #            main (a deploy per host main push would start one full deploy per host).
 #            FRONTENDS (the manifest's `frontends`: static web clients, each {repo, gate}) are planned like a host that
 #            consumes nothing (in the train when their ref is ahead of main, left out with a warning while main is not
-#            an ancestor of it) and NOT built or promoted in this job, which holds the tokens: the plan archives each at its sha, and the
-#            `frontend-gates` job (one runner per frontend, `permissions: {}`, no secret) runs its gate on that archive,
-#            dry run or live. `frontends-ready` names them at that sha only when every gate passed and this job promoted
-#            every repository and host it selected. The caller promotes them after its deploy with promote-only and this
+#            an ancestor of it) and NOT built or promoted by the train: the source job archives each at its sha (with
+#            the archive's digest), and the `frontend-gates` job (one runner per frontend, `permissions: {}`, no secret)
+#            checks the digest and runs its gate on that archive, dry run or live. `frontends-ready` names them at that
+#            sha only when every gate passed and the release job promoted every repository and host it selected. The caller promotes them after its deploy with promote-only and this
 #            version, so a client never reaches main ahead of the API it calls.
 #   record   writes the run summary and, when merryn-url is set, POSTs the release record.
 #
-# promote-only (recovery, with `version`) skips plan, build and publish: for a train whose packages are already on the
+# promote-only (recovery, with `version`) skips plan, build and publish (the build job only discovers each repository's
+# package ids, which takes MSBuild; the release job checks them against the package registry): for a train whose packages are already on the
 # feed (every package of a named repo must be there at that version), or a host-only train that published nothing (every
 # entry a host or a frontend: the caller's after-deploy promotion of frontends-ready is this case), it fast-forwards main and tags train/<version> at the repo=sha entries it is given, re-deriving the pins
 # that train packed,
@@ -149,16 +164,29 @@ on:
     outputs:
       version:
         description: The train version (also the train id and the train/<version> tag)
-        value: ${{ jobs.train.outputs.version }}
+        value: ${{ jobs.release.outputs.version }}
       hosts-promoted:
         description: "The hosts whose main this run moved, comma-separated (empty when none, and on a dry run): the caller's cue to deploy once"
-        value: ${{ jobs.train.outputs.hosts-promoted }}
+        value: ${{ jobs.release.outputs.hosts-promoted }}
       frontends-ready:
         description: "repo=sha entries, comma-separated: the manifest's frontends this live train selected, set only when every one's gate passed in the frontend-gates job and the train promoted every repository and host it selected (empty on a dry run, when none rode, when a gate failed, or when anything stranded). The caller promotes them after its deploy by calling this workflow again with promote-only set to this and version to the train version"
-        value: ${{ jobs.frontend-gates.result == 'success' && jobs.train.outputs.frontends-promotable || '' }}
+        value: ${{ jobs.frontend-gates.result == 'success' && jobs.release.outputs.frontends-promotable || '' }}
 
 permissions:
   contents: read
+
+# One train at a time per project (merryn-project; the organization when it is not given), and a train is never cancelled
+# half-way: a killed publish strands a half-train on the feed. A second dispatch queues behind the first instead of running
+# beside it, even if the Merryn check is bypassed. The group is the whole workflow's, not a job's (coordinator:C155): the
+# train is now a source, a build and a release job, and only a workflow-level group holds across all of them, so a second
+# run can never read the heads between this run's build and its promotion. The caller's after-deploy promote-only call
+# for frontends queues in this group too, and GitHub keeps one pending run per group: a train dispatched while it waits
+# replaces it, and that run's frontends are then not promoted (the run shows the frontends call cancelled; finish it with
+# promote-only and that train's frontends-ready). A caller must not put its own call of this workflow in a group of the
+# same name: the call would then wait on itself.
+concurrency:
+  group: release-train-${{ inputs.merryn-project || github.repository_owner }}
+  cancel-in-progress: false
 
 jobs:
   # The train manager's check (Merryn): before anything is cloned, built or pushed, the run proves it was dispatched by the
@@ -315,49 +343,57 @@ jobs:
           REPOS_TOKEN: ${{ secrets.repos-token }}
         run: python3 "$RUNNER_TEMP/merryn_gate.py" verify
 
+  # THE BUILD STAGE (coordinator:C155). Everything that runs a repository's code runs here, and only here: MSBuild
+  # evaluation in the plan, restore, build, test and pack, and promote-only's package discovery. The job holds no secret.
+  # Its only authority is its own GITHUB_TOKEN with contents: read and packages: read (the caller grants packages: read;
+  # a reusable workflow cannot raise its caller's token), which restores the org's private packages and can write
+  # nothing. It reads no repository from the server: the source job hands it a sealed git bundle per repository. What
+  # it produces (plan.json, the local feed, discovery.json) leaves as one sealed archive whose SHA-256 is this job's
+  # output, and the release job treats all of it as data.
+  # A caller that does not grant packages: read fails at startup, before any step, with GitHub's "nested job 'train' is
+  # requesting 'packages: read', but is only allowed 'packages: none'": grant it on the job that calls this workflow.
   train:
-    needs: merryn-gate
-    if: ${{ !cancelled() && (needs.merryn-gate.result == 'success' || needs.merryn-gate.result == 'skipped') && (vars.ACTIONS_BUDGET_STATE != 'hard' || inputs.override) }}
+    needs: source
+    if: ${{ !cancelled() && needs.source.result == 'success' }}
     runs-on: ${{ inputs.runner }}
     timeout-minutes: 180
-    # One train at a time per project (merryn-project; the organization when it is not given), and a train is never
-    # cancelled half-way: a killed publish strands a half-train on the feed. A second dispatch queues behind the first
-    # instead of running beside it, even if the Merryn check is bypassed. The caller's after-deploy promote-only call for
-    # frontends queues in this group too, and GitHub keeps one pending run per group: a train dispatched while it waits
-    # replaces it, and that run's frontends are then not promoted (the run shows the frontends job cancelled; finish it
-    # with promote-only and that train's frontends-ready).
-    concurrency:
-      group: release-train-${{ inputs.merryn-project || github.repository_owner }}
-      cancel-in-progress: false
+    permissions:
+      contents: read
+      packages: read
     outputs:
-      version: ${{ steps.plan.outputs.version || steps.promote-only.outputs.version }}
-      hosts-promoted: ${{ steps.promote.outputs.hosts-promoted || steps.promote-only.outputs.hosts-promoted }}
-      frontends-matrix: ${{ steps.plan.outputs.frontends-matrix }}
-      frontends-promotable: ${{ steps.promote.outputs.frontends-promotable }}
-      merryn-release: ${{ steps.record.outputs.merryn-release }}
+      version: ${{ steps.plan.outputs.version }}
+      selected: ${{ steps.plan.outputs.selected }}
+      build-digest: ${{ steps.seal.outputs.digest }}
     env:
       TRAIN_WORK: ${{ github.workspace }}/_train
+      TRAIN_HANDOFF: ${{ github.workspace }}/_handoff
+      TRAIN_MANIFEST: ${{ github.workspace }}/_handoff/manifest.json
       TRAIN_REF: ${{ inputs.ref }}
       TRAIN_REF_OVERRIDES: ${{ inputs.ref-overrides }}
       TRAIN_SPLIT: ${{ inputs.split }}
       TRAIN_DRY_RUN: ${{ inputs.dry-run }}
     steps:
-      - uses: actions/checkout@v4
-        with:
-          path: caller
-
       - uses: actions/setup-dotnet@v4
         with:
           dotnet-version: ${{ inputs.dotnet-version }}
 
-      - name: Write the train script
+      - &train-script
+        name: Write the train script
         run: |
           cat > "$RUNNER_TEMP/train.py" <<'TRAIN_PY'
           """dotnet release train: one run, every manifest repository, dependency order, one version stamp.
 
-          Subcommands, run in this order by dotnet-release-train.yml (each reads what the previous one wrote under
-          TRAIN_WORK):
+          Subcommands, run in this order by dotnet-release-train.yml, in three jobs (coordinator:C155): the source job
+          (trusted) runs split, source and seal-handoff; the build job (no secret) unseal-handoff, plan, build (or
+          discover) and seal-build; the release job (trusted) intake, verify, publish, promote (or promote-only) and
+          record. A trusted command never runs a repository's code, and only the release job's own repositories push.
 
+            source    fetch every repository into a bare repository of its own, resolve the shas, read the stamp, write
+                      TRAIN_HANDOFF (one bundle per repository, the manifest, source.json) and the frontends' archives
+            discover  (promote-only, build job) each manifest repository's package ids at the commit source resolved
+            intake    (release job) the build's sealed output, digest checked, as data
+            verify    (release job) check the build's output against source.json and the package registry, stage the
+                      packages, rebuild the train's commits in fresh repositories and require them to be the build's
             split     (only with TRAIN_SPLIT) create that branch at TRAIN_REF's tip in every manifest repo that lacks
                       it, leave it alone where it exists; every later command then takes TRAIN_SPLIT as the ref
             plan      clone every manifest repo at TRAIN_REF, read every .csproj, sort repos and projects by their
@@ -389,8 +425,9 @@ jobs:
                       (or ahead by train commits only), checked before anything is pushed
 
           Environment: TRAIN_WORK, TRAIN_MANIFEST, TRAIN_REF, TRAIN_REF_OVERRIDES, TRAIN_SPLIT, TRAIN_DRY_RUN, TRAIN_VERSION, TRAIN_PROMOTE, TRAIN_FEED,
-          REPOS_TOKEN, PACKAGES_TOKEN, MERRYN_URL, MERRYN_TOKEN; GITHUB_STEP_SUMMARY, GITHUB_OUTPUT and GITHUB_SERVER_URL as
-          Actions sets them.
+          TRAIN_HANDOFF, TRAIN_FRONTENDS, TRAIN_SOURCE_RECORD, TRAIN_EXPECTED_ORG, TRAIN_ARCHIVE, TRAIN_ARCHIVE_DIGEST,
+          TRAIN_PACKAGE_OWNERS (a local registry map), REPOS_TOKEN, PACKAGES_TOKEN, MERRYN_URL, MERRYN_TOKEN;
+          GITHUB_STEP_SUMMARY, GITHUB_OUTPUT, GITHUB_SERVER_URL and GITHUB_API_URL as Actions sets them.
           """
           import io
           import json
@@ -424,7 +461,24 @@ jobs:
           SWITCH = "UseProjectReferences"
           # A frontend's gate when its manifest entry names none: what a static frontend's own CI runs.
           DEFAULT_FRONTEND_GATE = ["npm ci", "npm test", "npm run build"]
-          FRONTENDS = WORK / "frontends"
+          # Where the source stage writes each riding frontend's archive for the frontend-gates job.
+          FRONTENDS = Path(os.environ["TRAIN_FRONTENDS"]).resolve() if os.environ.get("TRAIN_FRONTENDS") else WORK / "frontends"
+          # The source handoff (coordinator:C155): the trusted source stage fetches every repository with the token and
+          # writes one git bundle per repository, the manifest and source.json (the immutable shas, the stamp) here. The
+          # build stage, which holds no token, clones from these bundles instead of from the server.
+          HANDOFF = Path(os.environ["TRAIN_HANDOFF"]).resolve() if os.environ.get("TRAIN_HANDOFF") else None
+          # The trusted release stage's own work: fresh repositories it fetched itself (no repository code ever ran in them),
+          # the packages it validated and staged, and release.json, what it verified.
+          RELEASE = WORK / "release"
+          VERIFIED = RELEASE / "release.json"
+          # The SHA-256 of plan.json as a trusted stage (verify, promote, promote-only) last wrote it. release/ is out of the
+          # build archive's reach (BUILD_MEMBER) and intake clears the work folder, so only this job can write the mark.
+          TRUSTED_MARK = RELEASE / "plan.sha256"
+          DISCOVERY = WORK / "discovery.json"
+          # A repository or organization name as GitHub spells one: nothing that could reach git as an option, a path or a URL.
+          REPO_NAME = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.-]{0,99}")
+          # A NuGet package id: the file names and nuspec ids a trusted stage accepts.
+          PACKAGE_ID = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.-]{0,99}")
           ITEM_KEY = re.compile(r"\b(?:[a-z][a-z-]*:[A-Z]{1,5}\d+|FEAT-\d{3,5})\b")
 
 
@@ -451,8 +505,21 @@ jobs:
               return text
 
 
+          # Set by every command a trusted stage runs (source, split, intake, verify, publish, promote, promote-only, record):
+          # those hold the tokens, so they never run a repository's code. run() then refuses every dotnet command but
+          # `dotnet nuget push` (which reads a package as data), so no MSBuild evaluation, restore, build or test can run there.
+          TRUSTED = False
+
+
+          def trusted_stage():
+              global TRUSTED
+              TRUSTED = True
+
+
           def run(args, cwd=None, capture=False, env=None):
               shown = redact(" ".join(str(a) for a in args))
+              if TRUSTED and args and str(args[0]) == "dotnet" and [str(a) for a in args[1:3]] != ["nuget", "push"]:
+                  raise TrainError(f"a trusted stage runs no repository code, refused: {shown}")
               log(f"$ {shown}")
               result = subprocess.run([str(a) for a in args], cwd=cwd, text=True, env=env,
                                       stdout=subprocess.PIPE if capture else None,
@@ -475,17 +542,106 @@ jobs:
                     "-c", "filter.lfs.required=false", "-c", "core.hooksPath=/dev/null"]
 
 
-          def local_git(args, cwd=None, capture=False):
-              """A git command that needs no credential (init, add, commit, merge, tag), with LFS and hooks off."""
-              return run(["git", *NO_LFS, *args], cwd=cwd, capture=capture, env={**os.environ, "GIT_LFS_SKIP_SMUDGE": "1"})
+          def local_git(args, cwd=None, capture=False, env=None):
+              """A git command that needs no credential (init, add, commit, merge, tag, log), with LFS and hooks off. It never
+              carries the token, whatever it is."""
+              return run(["git", *NO_LFS, *args], cwd=cwd, capture=capture,
+                         env={**os.environ, "GIT_LFS_SKIP_SMUDGE": "1", **(env or {})})
+
+
+          # The only git commands that talk to a server, and so the only ones that ever carry the token (coordinator:C155).
+          NETWORK = ("clone", "fetch", "push", "ls-remote")
+          # The destinations a token-carrying command may name: <server>/<org>/<repo>.git for the manifest's repositories,
+          # registered by approve(). A remote name ("origin") is never accepted: a remote is configuration, and
+          # configuration in a checkout is what a repository's build could have rewritten.
+          APPROVED = set()
+          # Everything `git init` (or `git init --bare`) writes to a new repository's config. A token-carrying command runs
+          # only in a repository whose local config holds nothing else: no url.<x>.insteadOf (which -c cannot override), no
+          # http.*, credential.*, remote.*, include.* or core.sshCommand/gitProxy/fsmonitor, so its destination and what is
+          # sent there are exactly what the command line says.
+          GIT_CONFIG_ALLOWED = {"core.repositoryformatversion", "core.filemode", "core.bare", "core.logallrefupdates",
+                                "core.ignorecase", "core.precomposeunicode", "core.symlinks", "extensions.objectformat"}
+
+
+          def server_url():
+              return os.environ.get("GITHUB_SERVER_URL", "https://github.com").rstrip("/")
+
+
+          def approve(org, names):
+              """Register <server>/<org>/<name>.git for each name as an approved destination, after checking that the org and
+              every name are plain GitHub names."""
+              for part in [org, *names]:
+                  if not REPO_NAME.fullmatch(part or "") or part in (".", "..") or part.lower().endswith(".git"):
+                      raise TrainError(f"'{part}' is not a GitHub organization or repository name")
+              APPROVED.update(f"{server_url()}/{org}/{name}.git" for name in names)
+
+
+          def remote_url(org, name):
+              url = f"{server_url()}/{org}/{name}.git"
+              if url not in APPROVED:
+                  raise TrainError(f"{url} is not an approved destination (only the manifest's repositories in {org} are)")
+              return url
+
+
+          def clean_git_env():
+              """The environment of a token-carrying git: no system or global config (only what the command line and the
+              repository this stage created say), no inherited GIT_* variable that could name another config, directory or
+              transport, and no prompt."""
+              keep = ("GIT_SSL_CAINFO", "GIT_SSL_CAPATH")
+              env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_") or k in keep}
+              env.update(GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull, GIT_TERMINAL_PROMPT="0",
+                         GIT_LFS_SKIP_SMUDGE="1")
+              return env
+
+
+          def check_clean_git(dest):
+              """Positive check before the token is sent from dest: dest is a repository the running stage created itself (a
+              .git directory, not a gitfile or a link that could point elsewhere, or a bare repository), with no alternates,
+              no worktree config and nothing in its config beyond what `git init` writes. Raises TrainError naming what it
+              found."""
+              dest = Path(dest)
+              gitdir = dest / ".git"
+              if gitdir.is_symlink() or (gitdir.exists() and not gitdir.is_dir()):
+                  raise TrainError(f"{dest}: refusing to carry the token: .git is not a plain directory")
+              if not gitdir.exists():
+                  gitdir = dest
+                  if not ((dest / "HEAD").is_file() and (dest / "objects").is_dir() and (dest / "config").is_file()):
+                      raise TrainError(f"{dest}: refusing to carry the token: not a repository this stage created")
+              found = [extra for extra in ("config.worktree", "commondir", "objects/info/alternates",
+                                           "objects/info/http-alternates") if (gitdir / extra).exists()]
+              if found:
+                  raise TrainError(f"{dest}: refusing to carry the token: the repository has {', '.join(found)}")
+              keys = subprocess.run(["git", "config", "--file", str(gitdir / "config"), "--list", "--name-only"],
+                                    env=clean_git_env(), text=True, capture_output=True)
+              if keys.returncode != 0:
+                  raise TrainError(f"{dest}: refusing to carry the token: its git config does not parse")
+              unexpected = sorted({k for k in keys.stdout.split() if k.lower() not in GIT_CONFIG_ALLOWED})
+              if unexpected:
+                  raise TrainError(f"{dest}: refusing to carry the token: its git config sets {', '.join(unexpected)}")
 
 
           def git(args, cwd=None, capture=False):
+              """A git command. One that talks to a server (NETWORK) carries the token, and runs only (1) against exactly one
+              approved destination, named by URL, (2) from a repository this stage created whose metadata is clean
+              (check_clean_git), and (3) with no system or global config (clean_git_env), so nothing a repository's code
+              could have written decides where the header goes. Every other command runs through local_git(), without it."""
+              if not args or args[0] not in NETWORK:
+                  return local_git(args, cwd=cwd, capture=capture)
+              named = [str(a) for a in args[1:]]
+              destinations = [a for a in named if a in APPROVED]
+              other = [a for a in named if a not in APPROVED and (a == "origin" or "://" in a or a.startswith("git@"))]
+              if len(destinations) != 1 or other:
+                  raise TrainError(f"git {args[0]} carries the token only to one approved destination named by URL, got: "
+                                   f"{', '.join(destinations + other) or 'none'}")
+              if cwd is not None:
+                  check_clean_git(cwd)
               # The token travels as a per-command header, never in a remote URL, so nothing on disk holds it; run() redacts
               # it from what it prints.
               token = os.environ.get("REPOS_TOKEN", "")
               auth = ["-c", f"http.extraHeader=AUTHORIZATION: basic {basic_auth(token)}"] if token else []
-              return local_git([*auth, *args], cwd=cwd, capture=capture)
+              # No redirect either: the header goes to the approved URL's server and nowhere it points on to.
+              return run(["git", *NO_LFS, "-c", "credential.helper=", "-c", "http.followRedirects=false", *auth, *args],
+                         cwd=cwd, capture=capture, env=clean_git_env())
 
 
           def dotnet_env():
@@ -544,27 +700,79 @@ jobs:
                   gate = front.get("gate", DEFAULT_FRONTEND_GATE)
                   if not (isinstance(gate, list) and gate and all(isinstance(c, str) and c.strip() for c in gate)):
                       raise TrainError(f"{front['repo']}: a frontend's gate is a non-empty list of commands")
-                  # A frontend (a static web client) is neither packed nor built with dotnet. Its gate never runs in this
-                  # job, which holds the tokens: the plan archives the frontend at its sha and the frontend-gates job runs the
+                  # A frontend (a static web client) is neither packed nor built with dotnet. Its gate never runs in a job
+                  # that holds a token: the source job archives the frontend at its sha and the frontend-gates job runs the
                   # gate with no secret and no permission. The caller promotes it only after its deploy (frontends-ready).
                   frontends.append({"repo": front["repo"], "frontend": True, "gate": list(gate), "test": False})
               every += [f["repo"] for f in frontends]
               if len(set(n.lower() for n in every)) != len(every):
                   raise TrainError(f"{path}: a frontend is listed twice, or also as a repo or a host")
-              return {"org": org, "repos": repos, "hosts": hosts, "frontends": frontends}
+              # The identities a train may touch (coordinator:C155): the caller's own organization when the workflow names it
+              # (TRAIN_EXPECTED_ORG, github.repository_owner), and plain repository names, which become the only approved
+              # destinations of a token-carrying git command.
+              expected = os.environ.get("TRAIN_EXPECTED_ORG", "").strip()
+              if expected and org.lower() != expected.lower():
+                  raise TrainError(f"{path}: 'org' is {org}, but this train runs for {expected}; a manifest names only its own "
+                                   f"organization's repositories")
+              approve(org, every)
+              # Package ownership the registry cannot establish (coordinator:C155, the owner's ownership-source decision): a
+              # package GitHub Packages has never seen (a new package's first train) or one it holds unlinked is published
+              # only when the caller declares its exact id here against the manifest repository that produces it. A
+              # registry association always wins; a declaration never overrides one.
+              owners = data.get("package-owners", {})
+              if not isinstance(owners, dict) or not all(isinstance(k, str) and isinstance(v, str) for k, v in owners.items()):
+                  raise TrainError(f"{path}: package-owners maps exact package ids to manifest repository names")
+              by_name = {n.lower(): n for n in names}
+              wrong = sorted(f"{k}={v}" for k, v in owners.items() if v.lower() not in by_name or not PACKAGE_ID.fullmatch(k))
+              if wrong:
+                  raise TrainError(f"{path}: package-owners must name a package id and a repository in 'repos': {', '.join(wrong)}")
+              return {"org": org, "repos": repos, "hosts": hosts, "frontends": frontends,
+                      "package-owners": {k.lower(): by_name[v.lower()] for k, v in owners.items()}}
 
 
           # --- Reading a repository ----------------------------------------------------------------------------------------
 
           def clone(org, repo, ref, dest):
-              server = os.environ.get("GITHUB_SERVER_URL", "https://github.com")
-              # Blobless: the whole commit graph (ancestry, tags, messages) at the cost of one checkout.
+              """The build stage's checkout of a repository at ref. With a source handoff (the workflow's build job) it is
+              cloned from the bundle the trusted source stage fetched, with no token and no network; without one (a local
+              run) from the server."""
               try:
-                  git(["clone", "--quiet", "--filter=blob:none", "--branch", ref, f"{server}/{org}/{repo}.git", dest])
+                  if HANDOFF is not None:
+                      bundle = HANDOFF / f"{repo}.bundle"
+                      local_git(["clone", "--quiet", "--branch", ref, bundle, dest])
+                      local_git(["fetch", "--quiet", bundle, "+refs/tags/*:refs/tags/*"], cwd=dest)
+                  else:
+                      # Blobless: the whole commit graph (ancestry, tags, messages) at the cost of one checkout.
+                      git(["clone", "--quiet", "--filter=blob:none", "--branch", ref, remote_url(org, repo), dest])
               except TrainError:
                   raise TrainError(f"{repo}: could not clone branch '{ref}'. A train repo needs that branch "
                                    f"(Phase 1b creates `release` from main in every manifest repo).")
               return git(["rev-parse", "HEAD"], cwd=dest, capture=True).strip()
+
+
+          def trusted_clone(org, repo, refs, dest):
+              """A trusted stage's own repository (coordinator:C155): created here with `git init`, then the named branches
+              (as origin/<branch>) and every train/* tag fetched by URL from the approved destination. No repository code
+              has run in it or ever will (a trusted stage refuses to run any), so the push that later carries the token
+              from it goes where its command line says."""
+              if dest.exists():
+                  shutil.rmtree(dest)
+              dest.parent.mkdir(parents=True, exist_ok=True)
+              local_git(["init", "--quiet", dest])
+              specs = [f"+refs/heads/{r}:refs/remotes/origin/{r}" for r in dict.fromkeys(refs)]
+              try:
+                  git(["fetch", "--quiet", remote_url(org, repo), *specs, "+refs/tags/train/*:refs/tags/train/*"], cwd=dest)
+              except TrainError:
+                  raise TrainError(f"{repo}: could not fetch {', '.join(dict.fromkeys(refs))}")
+
+
+          def sha256_of(path):
+              import hashlib
+              digest = hashlib.sha256()
+              with open(path, "rb") as f:
+                  for block in iter(lambda: f.read(1 << 20), b""):
+                      digest.update(block)
+              return digest.hexdigest()
 
 
           def version_key(text):
@@ -893,6 +1101,12 @@ jobs:
               for path in sorted(list(Path(dest).rglob("*.csproj")) + list(Path(dest).rglob("Directory.Packages.props"))):
                   if {"bin", "obj", ".git"} & set(path.relative_to(dest).parts):
                       continue
+                  # Never through a link (the file, or a folder on its way): the write would land wherever the repository
+                  # points it, which in the release stage could be another repository's checkout. A target inside the
+                  # repository is visited as itself. Both stages skip alike, so the rebuilt commits still match.
+                  if path.is_symlink() or path.resolve() != Path(dest).resolve() / path.relative_to(dest):
+                      log(f"{path.relative_to(dest)}: a symbolic link (or under one); its pins are not rewritten")
+                      continue
                   text = path.read_text(encoding="utf-8")
 
                   def bump(m):
@@ -1212,18 +1426,32 @@ jobs:
               return False, "unchanged" + (f" since {front['tag']['tag']}" if front.get("tag") else "")
 
 
-          def archive_frontends(plan):
-              """The frontend-gates job's input: each selected frontend's tree at the sha the plan read, as a tar under
-              FRONTENDS (uploaded as one artifact), and one matrix row per frontend. The gate job gets the source this way, not
-              by cloning: it holds no token, so nothing the gate runs (the repository's scripts, every npm dependency's install
-              script) can reach one, change what this job publishes or pushes, or touch another repository's checkout."""
+          def frontend_rides(dest, sha, main):
+              """Whether a frontend rides this train: its ref is ahead of main, and main is an ancestor of it or ahead of it
+              by train commits only. One whose main has other commits is left out (the plan says so in its warnings)."""
+              return (not is_ancestor(dest, sha, main) and
+                      (is_ancestor(dest, main, sha) or only_train_commits(dest, sha, main)))
+
+
+          def archive_frontends(manifest, record, repositories):
+              """The frontend-gates job's input, made by the trusted source stage: each riding frontend's tree at the sha the
+              source stage resolved, as a tar under FRONTENDS (uploaded as one artifact), and one matrix row per frontend
+              with that tar's SHA-256, which the gate job checks before it extracts anything. The gate job gets the source
+              this way, not by cloning: it holds no token, so nothing the gate runs (the repository's scripts, every npm
+              dependency's install script) can reach one; and the digest comes from this stage's job outputs, so another
+              job replacing the artifact cannot change what is gated. Returns the rows; record["frontends"] names them."""
               rows = []
               FRONTENDS.mkdir(parents=True, exist_ok=True)
-              for name in plan.get("frontends_selected", []):
-                  repo = plan["repos"][name]
-                  git(["archive", "--format=tar", "-o", FRONTENDS / f"{name}.tar", repo["sha"]], cwd=checkout_dir(SRC, name))
-                  rows.append({"repo": name, "sha": repo["sha"], "gate": repo["gate"],
-                               "artifact": f"release-train-{plan['version']}-frontends"})
+              for front in manifest["frontends"]:
+                  name = front["repo"]
+                  entry, dest = record["repos"][name], repositories[name]
+                  if not frontend_rides(dest, entry["sha"], entry["main"]):
+                      continue
+                  tar = FRONTENDS / f"{name}.tar"
+                  local_git(["archive", "--format=tar", "-o", tar, entry["sha"]], cwd=dest)
+                  rows.append({"repo": name, "sha": entry["sha"], "gate": front["gate"], "artifact": "release-train-frontends",
+                               "digest": sha256_of(tar)})
+              record["frontends"] = [{"repo": row["repo"], "sha": row["sha"]} for row in rows]
               return rows
 
 
@@ -1329,12 +1557,12 @@ jobs:
               if not split:
                   log("No split was asked for.")
                   return
+              trusted_stage()
               manifest = load_manifest(os.environ["TRAIN_MANIFEST"])
-              server = os.environ.get("GITHUB_SERVER_URL", "https://github.com")
               names = [r["repo"] for r in manifest["repos"] + manifest["hosts"] + manifest["frontends"]]
               heads = {}
               for name in names:
-                  url = f"{server}/{manifest['org']}/{name}.git"
+                  url = remote_url(manifest["org"], name)
                   listed = git(["ls-remote", url, f"refs/heads/{ref}", f"refs/heads/{split}"], capture=True)
                   found = dict(reversed(line.split()) for line in listed.splitlines() if len(line.split()) == 2)
                   heads[name] = (url, found.get(f"refs/heads/{ref}"), found.get(f"refs/heads/{split}"))
@@ -1353,7 +1581,9 @@ jobs:
                   # The branch as it is now (a lane may have merged since the read above), fetched and pushed by name.
                   with tempfile.TemporaryDirectory() as scratch:
                       local_git(["init", "-q", scratch])
-                      git(["fetch", "-q", "--depth=1", "--filter=blob:none", url, f"refs/heads/{ref}"], cwd=scratch)
+                      # No --filter: a partial fetch writes promisor settings into the config, and a token-carrying git runs
+                      # only where the config holds nothing but what `git init` wrote (check_clean_git).
+                      git(["fetch", "-q", "--depth=1", url, f"refs/heads/{ref}"], cwd=scratch)
                       at_ref = git(["rev-parse", "FETCH_HEAD"], cwd=scratch, capture=True).strip()
                       git(["push", "-q", url, f"{at_ref}:refs/heads/{split}"], cwd=scratch)
                   created.append((name, at_ref))
@@ -1374,13 +1604,523 @@ jobs:
                       f.write("\n".join(lines) + "\n")
 
 
+          # --- The stage boundary (coordinator:C155) -------------------------------------------------------------------------
+          #
+          # The train runs as three jobs. SOURCE (trusted: the repos token) fetches every repository into a repository of its
+          # own, resolves the immutable shas and reads the stamp, and hands the build stage git bundles (no checkout settings, no
+          # credential). BUILD (no secret: the job's own token with contents and packages read) runs everything that executes a
+          # repository's code: MSBuild evaluation, restore, build, test, pack, and promote-only's package discovery. RELEASE
+          # (trusted: both tokens) takes the build's output as data, checks it against the source stage's record and the
+          # package registry, rebuilds the train's commits itself in fresh repositories, and only then publishes and pushes.
+
+          def handoff_record():
+              """The source stage's record as the handoff carries it (source.json), or None without a handoff."""
+              if HANDOFF is not None and (HANDOFF / "source.json").is_file():
+                  return json.loads((HANDOFF / "source.json").read_text())
+              return None
+
+
+          def trusted_record():
+              """The source stage's record as a trusted stage takes it: the source job's output (TRAIN_SOURCE_RECORD), which no
+              later job can change, or, in a single-process run, the handoff's source.json."""
+              text = os.environ.get("TRAIN_SOURCE_RECORD", "").strip()
+              record = json.loads(text) if text else handoff_record()
+              if not isinstance(record, dict) or not isinstance(record.get("repos"), dict):
+                  raise TrainError("no source record: a trusted stage takes its shas and stamp from the source stage, which did not run")
+              return record
+
+
+          def write_trusted_plan(plan):
+              """plan.json as a trusted stage writes it, and its mark (TRUSTED_MARK). record acts on no other plan."""
+              import hashlib
+              trusted_stage()
+              text = json.dumps(plan, indent=2)
+              PLAN.write_text(text)
+              RELEASE.mkdir(parents=True, exist_ok=True)
+              TRUSTED_MARK.write_text(hashlib.sha256(text.encode("utf-8")).hexdigest())
+
+
+          def read_trusted_plan():
+              """The plan a trusted stage of this job wrote, or None: the build's plan (intake extracts it unmarked), or one
+              changed since the mark, is data this job does not act on."""
+              if not TRUSTED_MARK.is_file() or not PLAN.is_file() or TRUSTED_MARK.is_symlink() or PLAN.is_symlink():
+                  return None
+              if sha256_of(PLAN) != TRUSTED_MARK.read_text().strip():
+                  return None
+              return json.loads(PLAN.read_text())
+
+
+          def promote_only_inputs(manifest):
+              """(version, {repo: sha as given}) for promote-only, refused before anything is read: the version must be a train
+              version, every entry a manifest repository and a commit id, and frontends are promoted in a call of their own."""
+              version = os.environ.get("TRAIN_VERSION", "").strip()
+              if not VERSION.fullmatch(version):
+                  raise TrainError(f"promote-only needs the train version of an already-published train, got '{version}'")
+              if os.environ.get("TRAIN_REF_OVERRIDES", "").strip():
+                  raise TrainError("promote-only takes no ref overrides: it promotes the shas it is given")
+              targets = repo_assignments(os.environ.get("TRAIN_PROMOTE", ""), "promote-only entry", "sha")
+              if not targets:
+                  raise TrainError("promote-only needs at least one repo=sha entry")
+              unknown = sorted(set(targets) - {r["repo"] for r in manifest["repos"] + manifest["hosts"] + manifest["frontends"]})
+              if unknown:
+                  raise TrainError(f"promote-only names repositories that are not in the manifest: {', '.join(unknown)}")
+              frontend_names = {f["repo"] for f in manifest["frontends"]}
+              if set(targets) & frontend_names and set(targets) - frontend_names:
+                  # A frontend's main is its deploy and must follow its API's: it is promoted only in a call of its own, after
+                  # the deploy (the caller's frontends job), never beside a repository or host that may still strand.
+                  raise TrainError("promote-only promotes frontends in a call of their own, after the deploy; this call also "
+                                   f"names {', '.join(sorted(set(targets) - frontend_names))}. Promote those first, deploy, then "
+                                   f"promote {', '.join(sorted(set(targets) & frontend_names))}.")
+              # A dispatch input reaches git as an argument: only a commit id (hex) is accepted, never a ref name or an option.
+              not_sha = sorted(f"{n}={v}" for n, v in targets.items() if not re.fullmatch(r"[0-9a-fA-F]{7,40}", v))
+              if not_sha:
+                  raise TrainError(f"promote-only takes commit ids (7 to 40 hex digits), not: {', '.join(not_sha)}")
+              return version, targets
+
+
+          def check_overrides(manifest, overrides, dry_run, ref):
+              if overrides and not dry_run:
+                  raise TrainError("ref overrides are for dry runs only: a live train assembles every repository from "
+                                   f"'{ref}' and promotes that to main (overrides named {', '.join(sorted(overrides))})")
+              unknown = sorted(set(overrides) - {r["repo"] for r in manifest["repos"] + manifest["hosts"] + manifest["frontends"]})
+              if unknown:
+                  raise TrainError(f"ref overrides name repositories that are not in the manifest: {', '.join(unknown)}")
+
+
+          def cmd_source():
+              """The trusted source stage: fetch every repository the run needs (each at its ref, with main and the train/* tags)
+              into a bare repository of its own, resolve the shas, read the stamp, and write the handoff: one git bundle per
+              repository, the manifest and source.json. On a train it also archives the riding frontends for their gates; for
+              promote-only it resolves the commit each manifest repository is read at, for the build stage's discovery. Nothing
+              here checks out or runs a file of any repository."""
+              trusted_stage()
+              if HANDOFF is None:
+                  raise TrainError("source needs TRAIN_HANDOFF, the folder it hands the build stage")
+              manifest = load_manifest(os.environ["TRAIN_MANIFEST"])
+              org, ref = manifest["org"], train_ref()
+              dry_run = os.environ.get("TRAIN_DRY_RUN", "true").lower() != "false"
+              promote = bool(os.environ.get("TRAIN_PROMOTE", "").strip())
+              record = {"org": org, "ref": ref, "dry_run": dry_run, "mode": "promote-only" if promote else "train", "repos": {}}
+              kinds = {**{r["repo"]: "repo" for r in manifest["repos"]}, **{h["repo"]: "host" for h in manifest["hosts"]},
+                       **{f["repo"]: "frontend" for f in manifest["frontends"]}}
+              if promote:
+                  version, targets = promote_only_inputs(manifest)
+                  entries = manifest["repos"] + [e for e in manifest["hosts"] + manifest["frontends"] if e["repo"] in targets]
+                  refs = {e["repo"]: ref for e in entries}
+                  record["version"] = version
+              else:
+                  overrides = ref_overrides()
+                  check_overrides(manifest, overrides, dry_run, ref)
+                  entries = manifest["repos"] + manifest["hosts"] + manifest["frontends"]
+                  refs = {e["repo"]: overrides.get(e["repo"], ref) for e in entries}
+                  record["build"], record["revision"] = stamp()
+              for folder in (HANDOFF, FRONTENDS):
+                  if folder.exists():
+                      shutil.rmtree(folder)
+              HANDOFF.mkdir(parents=True)
+              rows = []
+              with tempfile.TemporaryDirectory() as scratch:
+                  repositories = {}
+                  for entry in entries:
+                      name, branch = entry["repo"], refs[entry["repo"]]
+                      bare = Path(scratch) / name
+                      local_git(["init", "--quiet", "--bare", bare])
+                      specs = [f"+refs/heads/{b}:refs/heads/{b}" for b in dict.fromkeys([branch, "main"])]
+                      try:
+                          git(["fetch", "--quiet", remote_url(org, name), *specs, "+refs/tags/train/*:refs/tags/train/*"], cwd=bare)
+                      except TrainError:
+                          raise TrainError(f"{name}: could not fetch branch '{branch}' and main. A train repo needs that branch "
+                                           f"(Phase 1b creates `release` from main in every manifest repo).")
+                      local_git(["symbolic-ref", "HEAD", f"refs/heads/{branch}"], cwd=bare)
+                      sha = git(["rev-parse", f"refs/heads/{branch}"], cwd=bare, capture=True).strip()
+                      main = git(["rev-parse", "refs/heads/main"], cwd=bare, capture=True).strip()
+                      local_git(["bundle", "create", HANDOFF / f"{name}.bundle", "--all"], cwd=bare, capture=True)
+                      tag = latest_train_tag(bare)
+                      # The item keys the record and the release notes name, read here (the build's are its own report).
+                      log_range = ([f"{main}..{sha}"] if kinds[name] == "frontend" else
+                                   [f"{tag['sha']}..{sha}"] if tag else [sha, "-n", "200"])
+                      items = sorted(set(ITEM_KEY.findall(local_git(["log", "--format=%B", *log_range], cwd=bare,
+                                                                    capture=True))))
+                      record["repos"][name] = {"kind": kinds[name], "ref": branch, "sha": sha, "main": main, "tag": tag,
+                                               "items": items}
+                      repositories[name] = bare
+                      log(f"{name}: {branch} {sha[:12]}, main {main[:12]}")
+                  if promote:
+                      record["at"] = promote_only_points(manifest, version, targets, repositories, record)
+                  else:
+                      rows = archive_frontends(manifest, record, repositories)
+              (HANDOFF / "manifest.json").write_text(Path(os.environ["TRAIN_MANIFEST"]).read_text())
+              (HANDOFF / "source.json").write_text(json.dumps(record, indent=2))
+              output("record", json.dumps(record, separators=(",", ":")))
+              if not promote:
+                  output("frontends-matrix", json.dumps(rows, separators=(",", ":")))
+              log(f"Source: {len(record['repos'])} repositories at immutable shas, handed off as bundles"
+                  + (f"; stamp {record['build']}.{record['revision']}" if not promote else f"; promote-only {version}"))
+
+
+          def promote_only_points(manifest, version, targets, repositories, record):
+              """{manifest repository: the commit promote-only reads its packages at}: the commit its train/<version> tag names,
+              the sha given for it, or (neither) the train tag before that version, else its ref's tip. None for a given sha that
+              is not a commit (promote-only refuses it with the other problems)."""
+              tag, points = f"train/{version}", {}
+              for entry in manifest["repos"]:
+                  name, dest = entry["repo"], repositories[entry["repo"]]
+                  if git(["tag", "--list", tag], cwd=dest, capture=True).strip() and name not in targets:
+                      points[name] = git(["rev-list", "-n", "1", tag], cwd=dest, capture=True).strip()
+                  elif name in targets:
+                      try:
+                          points[name] = git(["rev-parse", "--verify", "--quiet", f"{targets[name]}^{{commit}}"], cwd=dest,
+                                             capture=True).strip()
+                      except TrainError:
+                          points[name] = None
+                  else:
+                      points[name] = (latest_train_tag(dest, before=version) or {"sha": record["repos"][name]["sha"]})["sha"]
+              return points
+
+
+          def cmd_discover():
+              """Promote-only's package discovery, in the build stage (no token): each manifest repository's packable package ids
+              at the commit the source stage resolved for it, read with MSBuild (which runs the repository's code), written to
+              discovery.json. The release stage takes this as data and checks every id against the trusted ownership source."""
+              record = handoff_record()
+              if record is None or record.get("mode") != "promote-only":
+                  raise TrainError("discover needs the source stage's promote-only record (TRAIN_HANDOFF)")
+              manifest = load_manifest(os.environ["TRAIN_MANIFEST"])
+              if WORK.exists():
+                  shutil.rmtree(WORK)
+              SRC.mkdir(parents=True)
+              found = {}
+              for entry in manifest["repos"]:
+                  name, sha = entry["repo"], record["at"].get(entry["repo"])
+                  if not sha:
+                      continue
+                  dest = checkout_dir(SRC, name)
+                  clone(manifest["org"], name, record["repos"][name]["ref"], dest)
+                  git(["checkout", "-q", "--detach", sha], cwd=dest)
+                  found[name] = {"sha": sha, "ids": sorted(p["id"] for p in (describe_project(dest, c) for c in find_projects(dest))
+                                                           if p["packable"])}
+                  log(f"{name} at {sha[:12]}: {', '.join(found[name]['ids']) or 'no package'}")
+              DISCOVERY.write_text(json.dumps(found, indent=2))
+
+
+          # --- Sealed handoffs between jobs ---------------------------------------------------------------------------------
+
+          # What each sealed archive may hold: a member any other name (a link, a device, a path that climbs out) is refused.
+          HANDOFF_MEMBER = re.compile(r"(source\.json|manifest\.json|[A-Za-z0-9_][A-Za-z0-9_.-]{0,99}\.bundle)")
+          BUILD_MEMBER = re.compile(r"(plan\.json|discovery\.json|feed/[A-Za-z0-9_][A-Za-z0-9_.+-]{0,200}\.nupkg)")
+
+
+          def seal(files, archive):
+              """files {name in the archive: path} into one uncompressed tar; returns its SHA-256, which the producing job
+              outputs and the consuming job checks before it reads anything."""
+              import tarfile
+              Path(archive).parent.mkdir(parents=True, exist_ok=True)
+              with tarfile.open(archive, "w") as tar:
+                  for name, path in sorted(files.items()):
+                      tar.add(path, arcname=name, recursive=False)
+              return sha256_of(archive)
+
+
+          def unseal(archive, digest, dest, allowed):
+              """Check the archive's SHA-256 against digest (from the producing job's outputs, which no other job can write),
+              then extract only regular files whose names allowed matches into dest."""
+              import tarfile
+              actual = sha256_of(archive)
+              if not digest or actual != digest.strip().lower():
+                  raise TrainError(f"{Path(archive).name}: SHA-256 {actual} is not the {digest or '(missing)'} its producing job "
+                                   f"reported; another job replaced it, nothing is read")
+              with tarfile.open(archive) as tar:
+                  members = tar.getmembers()
+                  bad = [m.name for m in members if not (m.isfile() and allowed.fullmatch(m.name))]
+                  if bad:
+                      raise TrainError(f"{Path(archive).name}: refusing members {', '.join(sorted(bad)[:5])}")
+                  dest.mkdir(parents=True, exist_ok=True)
+                  tar.extractall(dest, members=members, filter="data")
+
+
+          def cmd_seal_handoff():
+              output("digest", seal({p.name: p for p in HANDOFF.iterdir() if p.is_file()}, os.environ["TRAIN_ARCHIVE"]))
+
+
+          def cmd_unseal_handoff():
+              if HANDOFF.exists():
+                  shutil.rmtree(HANDOFF)
+              unseal(os.environ["TRAIN_ARCHIVE"], os.environ.get("TRAIN_ARCHIVE_DIGEST", ""), HANDOFF, HANDOFF_MEMBER)
+
+
+          def cmd_seal_build():
+              files = {p.name: p for p in (PLAN, DISCOVERY) if p.is_file()}
+              files.update({f"feed/{p.name}": p for p in sorted(FEED.glob("*.nupkg"))} if FEED.is_dir() else {})
+              if not files:
+                  log("The build stage wrote nothing to hand on.")
+                  return
+              output("digest", seal(files, os.environ["TRAIN_ARCHIVE"]))
+
+
+          def cmd_intake():
+              """The release stage's intake of the build's output: checked against the digest the build job reported, then only
+              plan.json, discovery.json and feed/*.nupkg are extracted into a fresh work folder."""
+              trusted_stage()
+              if WORK.exists():
+                  shutil.rmtree(WORK)
+              unseal(os.environ["TRAIN_ARCHIVE"], os.environ.get("TRAIN_ARCHIVE_DIGEST", ""), WORK, BUILD_MEMBER)
+
+
+          # --- Package ownership (the owner's choice: the registry first, then the caller's exact declaration) ---------------
+
+          _REGISTRY = {}
+
+
+          def package_registry(org):
+              """{lower-case package id: "owner/repository" it is linked to, or None when the registry holds it unlinked}: the
+              org's NuGet packages in GitHub Packages, read with the packages token (TRAIN_PACKAGE_OWNERS names a JSON file of the
+              same map instead, for a local run). A registry that cannot be read raises: ownership fails closed."""
+              path = os.environ.get("TRAIN_PACKAGE_OWNERS", "").strip()
+              if path:
+                  data = json.loads(Path(path).read_text()) if Path(path).is_file() else {}
+                  return {str(k).lower(): (str(v) if v else None) for k, v in data.items()}
+              if org in _REGISTRY:
+                  return _REGISTRY[org]
+              token = os.environ.get("PACKAGES_TOKEN", "")
+              if not token:
+                  raise TrainError("reading the package registry needs the packages token")
+              api = os.environ.get("GITHUB_API_URL", "https://api.github.com").rstrip("/")
+              found, page = {}, 1
+              while True:
+                  request = urllib.request.Request(f"{api}/orgs/{org}/packages?package_type=nuget&per_page=100&page={page}",
+                                                   headers={"Authorization": f"Bearer {token}",
+                                                            "Accept": "application/vnd.github+json"})
+                  try:
+                      with urllib.request.build_opener(_NoRedirect).open(request, timeout=60) as response:
+                          items = json.loads(response.read().decode("utf-8"))
+                  except (OSError, ValueError) as error:
+                      raise TrainError(f"could not read the package registry of {org}: {redact(str(error))}")
+                  for item in items:
+                      found[str(item.get("name", "")).lower()] = (item.get("repository") or {}).get("full_name") or None
+                  if len(items) < 100:
+                      break
+                  page += 1
+              _REGISTRY[org] = found
+              return found
+
+
+          def package_owner(manifest, registry, package_id):
+              """(the manifest repository that owns package_id, how that is known). The registry's link decides; a package the
+              registry has never seen or holds unlinked needs the caller's exact declaration (package-owners). Raises TrainError
+              when neither establishes a manifest repository."""
+              key = package_id.lower()
+              linked = registry.get(key)
+              if linked:
+                  owner_org, _, owner_repo = linked.partition("/")
+                  match = [r["repo"] for r in manifest["repos"] if r["repo"].lower() == owner_repo.lower()]
+                  if owner_org.lower() != manifest["org"].lower() or not match:
+                      raise TrainError(f"{package_id} is linked to {linked} in the package registry, which is not a manifest "
+                                       f"repository; a declaration cannot override the registry")
+                  return match[0], "linked in the package registry"
+              declared = manifest["package-owners"].get(key)
+              if declared:
+                  return declared, "declared in the manifest's package-owners"
+              raise TrainError(f"{package_id}: the package registry {'holds it unlinked' if key in registry else 'has never seen it'}, "
+                               f"and the manifest's package-owners does not declare it; declare its repository there to publish it")
+
+
+          def nuspec_commit(nupkg):
+              with zipfile.ZipFile(nupkg) as z:
+                  root = ET.fromstring(z.read(next(n for n in z.namelist() if n.endswith(".nuspec") and "/" not in n)))
+              repository = next((e for e in root.iter() if e.tag.split("}")[-1] == "repository"), None)
+              return (repository.get("commit") or "").strip() if repository is not None else ""
+
+
+          def cmd_verify():
+              """The release stage's check of the build's output, before anything is published or pushed. The build stage ran
+              the repositories' code, so everything it wrote is data: the run, the ref, the stamp and every base sha must be the
+              source stage's; every package's id must belong to its repository by the trusted ownership source, its file name,
+              nuspec id and version must agree and carry the stamp, and its in-train dependencies must name their train versions;
+              the train label must follow from those versions. Then each selected repository and host is fetched fresh, and the
+              train's own commits are rebuilt here from those inputs alone (make_train_commits); on a live train each must be the
+              very commit the build packed and tested (and the commit each package's nuspec names), on a dry run the same pins.
+              Writes release.json (the validated packages, staged under release/feed, and the commits to promote)."""
+              trusted_stage()
+              record = trusted_record()
+              manifest = load_manifest(os.environ["TRAIN_MANIFEST"])
+              org = manifest["org"]
+              dry_run = os.environ.get("TRAIN_DRY_RUN", "true").lower() != "false"
+              plan = json.loads(PLAN.read_text())
+              problems = []
+              names, host_names = {r["repo"] for r in manifest["repos"]}, {h["repo"] for h in manifest["hosts"]}
+              if record.get("mode") != "train" or record.get("org") != org or plan.get("org") != org:
+                  problems.append(f"the run is not this manifest's train (org {plan.get('org')!r}, source {record.get('org')!r})")
+              if plan.get("ref") != record.get("ref") or train_ref() != record.get("ref"):
+                  problems.append(f"ref {plan.get('ref')!r} is not the source stage's {record.get('ref')!r}")
+              build, revision = record.get("build"), record.get("revision")
+              if (plan.get("build"), plan.get("revision")) != (build, revision):
+                  problems.append(f"stamp {plan.get('build')}.{plan.get('revision')} is not the source stage's {build}.{revision}")
+              if bool(plan.get("dry_run")) != dry_run or bool(record.get("dry_run")) != dry_run:
+                  problems.append("the build's dry-run flag is not this run's")
+              selected, hosts_selected = list(plan.get("selected", [])), list(plan.get("hosts_selected", []))
+              frontends = [f["repo"] for f in record.get("frontends", [])]
+              # The build job's outputs (the workflow passes them) must be its plan's, and its frontends the source stage's.
+              claimed = os.environ.get("TRAIN_BUILD_SELECTED")
+              if claimed is not None and claimed != ",".join(selected + hosts_selected + list(plan.get("frontends_selected", []))):
+                  problems.append(f"the build job's selected output ({claimed!r}) is not its plan's selection")
+              claimed = os.environ.get("TRAIN_BUILD_VERSION")
+              if claimed is not None and claimed != plan.get("version"):
+                  problems.append(f"the build job's version output ({claimed!r}) is not its plan's {plan.get('version')!r}")
+              if list(plan.get("frontends_selected", [])) != frontends:
+                  problems.append("the build's frontends are not the ones the source stage archived for their gates")
+              problems += [f"{n} is not a manifest repository" for n in selected if n not in names]
+              problems += [f"{n} is not a manifest host" for n in hosts_selected if n not in host_names]
+              if len(set(selected + hosts_selected)) != len(selected + hosts_selected):
+                  problems.append("a repository is selected twice")
+              for name in [n for n in selected + hosts_selected if n in names | host_names]:
+                  if (plan.get("repos", {}).get(name) or {}).get("base") != record["repos"].get(name, {}).get("sha"):
+                      problems.append(f"{name}: the build's base is not the sha the source stage resolved")
+              if problems:
+                  raise TrainError("the build stage's output is not this train's; nothing was published or pushed:\n  "
+                                   + "\n  ".join(problems))
+
+              registry = package_registry(org) if (plan.get("packages") or plan.get("owners")) else {}
+
+              def owned(package_id, repo):
+                  try:
+                      owner, how = package_owner(manifest, registry, package_id)
+                  except TrainError as error:
+                      problems.append(str(error))
+                      return False
+                  if owner != repo:
+                      problems.append(f"{package_id} is {owner}'s ({how}), but the build packed it from {repo}")
+                      return False
+                  return True
+
+              packages, versions, staged = [], {}, RELEASE / "feed"
+              if RELEASE.exists():
+                  shutil.rmtree(RELEASE)
+              staged.mkdir(parents=True)
+              ship = set(plan.get("train_ids", []))
+              for package in plan.get("packages", []):
+                  pid, version, repo, file = (str(package.get(k, "")) for k in ("id", "version", "repo", "file"))
+                  if not PACKAGE_ID.fullmatch(pid) or pid in versions:
+                      problems.append(f"package {pid!r}: not a package id, or listed twice")
+                      continue
+                  if not VERSION.fullmatch(version) or stamp_of(version) != (build, revision):
+                      problems.append(f"{pid} {version}: not a version carrying this train's stamp {build}.{revision}")
+                      continue
+                  if repo not in selected:
+                      problems.append(f"{pid}: packed from {repo!r}, which is not a selected repository")
+                      continue
+                  if not owned(pid, repo):
+                      continue
+                  source = FEED / file
+                  if file.lower() != f"{pid}.{version}.nupkg".lower() or source.is_symlink() or not source.is_file():
+                      problems.append(f"{pid} {version}: the build's file {file!r} is not {pid}.{version}.nupkg")
+                      continue
+                  try:
+                      nid, nversion, deps = nuspec_of(source)
+                  except (OSError, ValueError, StopIteration, KeyError, IndexError, AttributeError, zipfile.BadZipFile,
+                          ET.ParseError) as error:
+                      problems.append(f"{file}: not a readable package ({error})")
+                      continue
+                  if (nid or "").lower() != pid.lower() or nuget_normalized(nversion) != version:
+                      problems.append(f"{file}: its nuspec says {nid} {nversion}")
+                      continue
+                  shutil.copyfile(source, staged / file)
+                  versions[pid] = version
+                  packages.append({"repo": repo, "id": pid, "version": version, "file": file, "deps": deps,
+                                   "dependencies": [f"{d} {v}" for d, v in deps if d in ship]})
+              if set(versions) != ship:
+                  problems.append(f"the build's packages ({', '.join(sorted(versions)) or 'none'}) are not its train "
+                                  f"({', '.join(sorted(ship)) or 'none'})")
+              for package in packages:
+                  wrong = [f"{d} {v}" for d, v in package.pop("deps") if d in versions and lower_bound(v) != versions[d]]
+                  if wrong:
+                      problems.append(f"{package['file']}: depends on {', '.join(wrong)}, not the train versions")
+              owners = {str(k): str(v) for k, v in (plan.get("owners") or {}).items()}
+              for pid, repo in sorted(owners.items()):
+                  # A package outside the train moves only exact pins forward; one the feed has never seen moves none.
+                  if pid not in ship and repo in names and PACKAGE_ID.fullmatch(pid) and feed_versions(org, pid):
+                      owned(pid, repo)
+                  elif repo not in names or not PACKAGE_ID.fullmatch(pid):
+                      problems.append(f"the build names {pid!r} as {repo!r}'s, which is not a manifest repository")
+              tags = [r["tag"]["tag"] for r in record["repos"].values() if r.get("tag")]
+              version = plan.get("version")
+              if not problems and train_label(build, revision, versions.values(), tags) != version:
+                  problems.append(f"train label {version} does not follow from the stamp, the packages' versions and the tags")
+              if problems:
+                  raise TrainError("the build stage's output failed the release checks; nothing was published or pushed:\n  "
+                                   + "\n  ".join(problems))
+
+              published = published_versions(org, set(owners) - ship, version)
+              verified = {"version": version, "packages": packages, "repos": {}}
+              for name in selected + hosts_selected:
+                  entry, built = record["repos"][name], plan["repos"][name]
+                  dest = checkout_dir(RELEASE, name)
+                  trusted_clone(org, name, [entry["ref"], "main"], dest)
+                  base, main = entry["sha"], entry["main"]
+                  if not has_commit(dest, base):
+                      problems.append(f"{name}: {base[:12]} is not in {org}/{name}")
+                      continue
+                  git(["checkout", "-q", "--detach", base], cwd=dest)
+                  reconcile, carry = None, None
+                  if not is_ancestor(dest, main, base):
+                      if only_train_commits(dest, base, main):
+                          reconcile, carry = main, pins_at(dest, main, set(owners))
+                      elif not dry_run:
+                          problems.append(f"{name}: main ({main[:12]}) is not an ancestor of {entry['ref']} ({base[:12]})")
+                          continue
+                  sha, pins, made = make_train_commits(dest, version, record["ref"], reconcile, versions, newest(published, carry),
+                                                       not dry_run)
+                  if not dry_run and sha != built.get("sha"):
+                      problems.append(f"{name}: the build's commit {str(built.get('sha'))[:12]} is not the train's own rebuild "
+                                      f"{sha[:12]} of {base[:12]}")
+                  if dry_run and sorted(map(list, pins)) != sorted(map(list, built.get("pins", []))):
+                      problems.append(f"{name}: the build's pins are not the ones the trusted inputs give")
+                  for package in [p for p in packages if p["repo"] == name]:
+                      commit = nuspec_commit(staged / package["file"])
+                      if not commit:
+                          # The SDK writes it from the repository the pack ran in; a nuspec without one cannot show it.
+                          problems.append(f"{package['file']}: its nuspec names no commit, so it cannot show it was packed "
+                                          f"from {sha[:12]}")
+                      elif commit != sha:
+                          problems.append(f"{package['file']}: packed from {commit[:12]}, not from {sha[:12]}")
+                  verified["repos"][name] = {"sha": sha, "base": base, "main": main, "train_commits": made,
+                                             "pins": [list(p) for p in pins]}
+                  log(f"{name}: verified {base[:12]} -> {sha[:12]}" + (f" with {len(pins)} pin(s)" if pins else ""))
+              if problems:
+                  raise TrainError("the build stage's output failed the release checks; nothing was published or pushed:\n  "
+                                   + "\n  ".join(problems))
+              VERIFIED.write_text(json.dumps(verified, indent=2))
+              # What record and promote act on comes from here: the rebuilt commits, the source stage's tags, items and
+              # frontends, the validated packages, and nothing promoted yet. The rest of the build's plan is display only.
+              for name, repo in verified["repos"].items():
+                  plan["repos"][name].update(sha=repo["sha"], base=repo["base"], main=repo["main"],
+                                             train_commits=repo["train_commits"], pins=repo["pins"], host=name in host_names,
+                                             tag=record["repos"][name].get("tag"), items=record["repos"][name].get("items", []))
+              for front in record.get("frontends", []):
+                  plan["repos"].setdefault(front["repo"], {}).update(
+                      sha=front["sha"], tag=record["repos"][front["repo"]].get("tag"),
+                      items=record["repos"][front["repo"]].get("items", []))
+              plan.update(org=org, ref=record["ref"], dry_run=dry_run, selected=selected, hosts_selected=hosts_selected,
+                          frontends_selected=frontends, packages=[dict(p) for p in packages], promoted=[], main_moved=[],
+                          stranded=[], release_behind=[], release_refused=[], mode="train", verified=True)
+              write_trusted_plan(plan)
+              output("version", version)
+              output("selected", ",".join(selected + hosts_selected + frontends))
+              log(f"Verified train {version}: {len(packages)} package(s), {len(verified['repos'])} repositor(ies) rebuilt and "
+                  f"matched, from the source stage's shas.")
+
+
           # The train's own commits (pin bumps, reconciling main into the ref) carry this author and a "[train <version>]"
           # subject. That pair is how a plan recognises main being ahead of the ref by nothing but train commits.
           TRAIN_NAME, TRAIN_EMAIL = "release-train", "release-train@users.noreply.github.com"
 
 
-          def train_commit(cwd, args):
-              local_git(["-c", f"user.name={TRAIN_NAME}", "-c", f"user.email={TRAIN_EMAIL}", *args], cwd=cwd)
+          def train_commit(cwd, args, version):
+              """A train commit, dated at the train's stamp (author and committer alike), so the same change on the same
+              parent is the same commit wherever it is made: the trusted release stage rebuilds each commit the build stage
+              made from trusted inputs and compares the two shas before anything is published (coordinator:C155)."""
+              when = f"@{int(stamp_time(version).timestamp())} +0000"
+              local_git(["-c", f"user.name={TRAIN_NAME}", "-c", f"user.email={TRAIN_EMAIL}", *args], cwd=cwd,
+                        env={"GIT_AUTHOR_DATE": when, "GIT_COMMITTER_DATE": when})
               return git(["rev-parse", "HEAD"], cwd=cwd, capture=True).strip()
 
 
@@ -1408,7 +2148,29 @@ jobs:
                    for v in sorted(groups, key=lambda v: (v != version, version_key(v) if VERSION.fullmatch(v) else ()))] +
                   others)
               local_git(["add", "--", *sorted({path for path, *_ in pins})], cwd=src)
-              return train_commit(src, ["commit", "-q", "-m", message])
+              return train_commit(src, ["commit", "-q", "-m", message], version)
+
+
+          def make_train_commits(dest, version, ref, reconcile, train, latest, commit):
+              """The train's own commits on top of the checkout in dest, made the same way by the build stage (which packs
+              and tests the result) and by the trusted release stage (which rebuilds them from trusted inputs and compares):
+              when main is ahead of the ref by an earlier train's commits only (reconcile, main's sha), main recorded as
+              merged with the ref's tree kept exactly; then every exact pin moved (pin_train_versions) and committed.
+              With commit false (a dry run) the pins are rewritten in the working tree only. Returns (HEAD, pins, whether a
+              commit was made)."""
+              made = False
+              if reconcile and commit:
+                  # main is ahead of the ref by an earlier train's commits only (see plan). Record main as merged, keeping
+                  # the ref's tree exactly: the pins below re-derive what those commits set, so main fast-forwards to
+                  # this train's sha and the build still tests exactly the ref plus this train's pins.
+                  train_commit(dest, ["merge", "-q", "-s", "ours", "--no-ff", "-m",
+                                      f"[train {version}] reconcile main's train commits into {ref}", reconcile], version)
+                  made = True
+              pins = pin_train_versions(dest, train, latest)
+              if pins and commit:
+                  commit_pins(dest, pins, version, train)
+                  made = True
+              return git(["rev-parse", "HEAD"], cwd=dest, capture=True).strip(), pins, made
 
 
           def cmd_plan():
@@ -1416,13 +2178,7 @@ jobs:
               ref = train_ref()
               dry_run = os.environ.get("TRAIN_DRY_RUN", "true").lower() != "false"
               overrides = ref_overrides()
-              if overrides and not dry_run:
-                  raise TrainError("ref overrides are for dry runs only: a live train assembles every repository from "
-                                   f"'{ref}' and promotes that to main (overrides named {', '.join(sorted(overrides))})")
-              unknown = sorted(set(overrides) - {r["repo"] for r in manifest["repos"] + manifest["hosts"] +
-                                                     manifest["frontends"]})
-              if unknown:
-                  raise TrainError(f"ref overrides name repositories that are not in the manifest: {', '.join(unknown)}")
+              check_overrides(manifest, overrides, dry_run, ref)
               if WORK.exists():
                   shutil.rmtree(WORK)
               SRC.mkdir(parents=True)
@@ -1566,7 +2322,10 @@ jobs:
 
               frontends_selected = [n for n in frontends_selected if repos[n]["selected"]]
 
-              build, revision = stamp()
+              # The one clock reading: the trusted source stage's (source.json), which the release stage checks every
+              # version against; read here only for a run without a source handoff.
+              record = handoff_record()
+              build, revision = (record["build"], record["revision"]) if record else stamp()
               # Each package's train version is what its own project evaluates to under the stamp, with exactly the
               # properties the pack passes: its Directory.Build.props declares VersionMajor.VersionMinor, the train only
               # stamps build and revision. Evaluated here, from the checkout the build copies to pack (the build only adds
@@ -1597,7 +2356,7 @@ jobs:
                       "version": version, "build": build, "revision": revision, "versions": versions,
                       "dry_run": dry_run, "overrides": overrides, "warnings": warnings,
                       "repo_order": repo_order, "selected": selected, "train_ids": train_ids, "ship": ship,
-                      "decisions": decisions, "published": published,
+                      "decisions": decisions, "published": published, "owners": owner,
                       "repo_edges": repo_edges, "repos": repos, "hosts": list(hosts), "hosts_selected": hosts_selected,
                       "frontends": list(frontends), "frontends_selected": frontends_selected,
                       "packages": [], "promoted": [], "stranded": [], "release_behind": [], "release_refused": []}
@@ -1619,7 +2378,6 @@ jobs:
               for package_id, reason in ship.items():
                   log(f"  + {package_id} {versions.get(package_id, '(no version: see the error above)')}: {reason}")
               output("version", version)
-              output("frontends-matrix", json.dumps(archive_frontends(plan), separators=(",", ":")))
               # No NuGet cache for a tenant with frontends: their gates run untrusted npm code in this caller's cache scope,
               # and a cache entry such code plants (under any key, after an eviction, or from another branch's scope) would
               # be restored into this job, where restored packages' build targets run beside the tokens.
@@ -1684,22 +2442,14 @@ jobs:
               # train is the one place that knows the version it is about to publish. On a live train that edit is
               # committed on top of the ref (only the project files, never the nuget.config edit below), so main and the
               # ref receive exactly what was packed. A dry run keeps the edit in the runner's copy only.
-              if repo.get("reconcile") and not plan["dry_run"]:
-                  # main is ahead of the ref by an earlier train's commits only (see plan). Record main as merged, keeping
-                  # the ref's tree exactly: the pins below re-derive what those commits set, so main fast-forwards to
-                  # this train's sha and the build still tests exactly the ref plus this train's pins.
-                  repo["sha"] = train_commit(src, ["merge", "-q", "-s", "ours", "--no-ff", "-m",
-                                                   f"[train {version}] reconcile main's train commits into {plan['ref']}",
-                                                   repo["reconcile"]])
-                  repo["train_commits"] = True
-              pins = pin_train_versions(src, train, newest(plan.get("published"), repo.get("carry")))
+              sha, pins, made = make_train_commits(src, version, plan["ref"], repo.get("reconcile"), train,
+                                                   newest(plan.get("published"), repo.get("carry")), not plan["dry_run"])
               repo["pins"] = [list(p) for p in pins]
+              if made:
+                  repo["sha"], repo["train_commits"] = sha, True
               if pins:
                   log(f"{name}: pinned {len(pins)} reference(s): " +
                       ", ".join(sorted({f'{pid} ({old} -> {new})' for _, pid, old, new in pins})))
-                  if not plan["dry_run"]:
-                      repo["sha"] = commit_pins(src, pins, version, train)
-                      repo["train_commits"] = True
               if repo.get("host"):
                   point_at_local_feed(src, train_ids)
                   build_host(repo, src, env)
@@ -1753,11 +2503,19 @@ jobs:
 
 
           def cmd_publish():
-              plan = json.loads(PLAN.read_text())
+              """Push the packages the release stage verified and staged (release/feed), in order, from an empty folder so no
+              repository's nuget.config is read. Never the build's own feed folder."""
+              trusted_stage()
+              if not VERIFIED.exists() or not (read_trusted_plan() or {}).get("verified"):
+                  cmd_verify()
+              verified = json.loads(VERIFIED.read_text())
+              plan = read_trusted_plan()
               source = f"https://nuget.pkg.github.com/{plan['org']}/index.json"
-              for package in plan["packages"]:
-                  run(["dotnet", "nuget", "push", FEED / package["file"], "--source", source,
-                       "--api-key", os.environ["PACKAGES_TOKEN"], "--skip-duplicate", "--no-symbols"], env=dotnet_env())
+              with tempfile.TemporaryDirectory() as empty:
+                  for package in verified["packages"]:
+                      run(["dotnet", "nuget", "push", RELEASE / "feed" / package["file"], "--source", source,
+                           "--api-key", os.environ["PACKAGES_TOKEN"], "--skip-duplicate", "--no-symbols"],
+                          cwd=empty, env=dotnet_env())
 
 
           def promote_repo(plan, name, repo, dest):
@@ -1770,13 +2528,14 @@ jobs:
                   # and the ref keeps the lane's work: main still moves to exactly what was built and tested, and the next
                   # plan sees main ahead of the ref by train commits only and reconciles them (rule (a), coordinator:C44).
                   try:
-                      git(["push", "origin", f"{repo['sha']}:refs/heads/{plan['ref']}"], cwd=dest)
+                      git(["push", remote_url(plan["org"], name), f"{repo['sha']}:refs/heads/{plan['ref']}"], cwd=dest)
                   except TrainError:
                       # Only a ref that moved is the expected case. When the remote ref is still an ancestor of what the
                       # train pushed, the push was a fast-forward and was refused for another reason (branch protection, the
                       # token's rights): say so, rather than letting every train quietly leave the ref behind.
                       try:
-                          remote = git(["ls-remote", "origin", f"refs/heads/{plan['ref']}"], cwd=dest, capture=True).split()
+                          remote = git(["ls-remote", remote_url(plan["org"], name), f"refs/heads/{plan['ref']}"], cwd=dest,
+                                       capture=True).split()
                       except TrainError:
                           remote = []
                       if remote and is_ancestor(dest, remote[0], repo["sha"]):
@@ -1790,13 +2549,13 @@ jobs:
                               f"commits yet; main still takes {repo['sha'][:12]} and the next train reconciles {plan['ref']}")
               if repo["main"] != repo["sha"]:
                   # A plain push: the remote refuses anything but a fast-forward. Never forced.
-                  git(["push", "origin", f"{repo['sha']}:refs/heads/main"], cwd=dest)
+                  git(["push", remote_url(plan["org"], name), f"{repo['sha']}:refs/heads/main"], cwd=dest)
               # main is at what was built from here on, even if the tag push below fails and the repository is recorded as
               # stranded: a host listed here is on main and so needs the caller's deploy (hosts-promoted).
               plan.setdefault("main_moved", []).append(name)
               local_git(["-c", f"user.name={TRAIN_NAME}", "-c", f"user.email={TRAIN_EMAIL}",
                    "tag", "-a", tag, repo["sha"], "-m", f"Release train {plan['version']}"], cwd=dest)
-              git(["push", "origin", f"refs/tags/{tag}"], cwd=dest)
+              git(["push", remote_url(plan["org"], name), f"refs/tags/{tag}"], cwd=dest)
               plan["promoted"].append(name)
 
 
@@ -1807,14 +2566,15 @@ jobs:
               plan.setdefault("stranded", [])
               plan.setdefault("release_behind", [])
               for name in names:
-                  repo, dest = plan["repos"][name], checkout_dir(SRC, name)
+                  # The release stage's own repository (verify, promote-only): never a checkout the build stage ran code in.
+                  repo, dest = plan["repos"][name], checkout_dir(RELEASE, name)
                   try:
                       promote_repo(plan, name, repo, dest)
                   except TrainError as error:
                       plan["stranded"].append({"repo": name, "sha": repo["sha"], "base": repo.get("base", repo["sha"]),
                                                "reason": redact(str(error))})
                       log(f"::error::{name}: not promoted: {redact(str(error))}")
-                  PLAN.write_text(json.dumps(plan, indent=2))
+                  write_trusted_plan(plan)
               # Written before a stranding fails the step, and from main_moved rather than promoted: a host whose main
               # moved is on main whether or not its own tag push or another repository then failed, and the caller's one
               # deploy has to pick it up.
@@ -1827,7 +2587,12 @@ jobs:
 
 
           def cmd_promote():
-              plan = json.loads(PLAN.read_text())
+              trusted_stage()
+              # The manifest names the only destinations a push may go to (approve()); the plan is the one verify rewrote.
+              load_manifest(os.environ["TRAIN_MANIFEST"])
+              if not VERIFIED.exists() or not (read_trusted_plan() or {}).get("verified"):
+                  cmd_verify()
+              plan = read_trusted_plan()
               # Hosts last, like the build: main moving is a host's deploy, so it moves only once every package repository
               # it consumes has been promoted (or recorded as stranded).
               promote_all(plan, [n for n in plan["selected"] + plan.get("hosts_selected", []) if n not in plan["promoted"]])
@@ -1835,7 +2600,8 @@ jobs:
               # sha the plan archived for their gate. The workflow's frontends-ready output passes this on only when every
               # gate passed; the caller promotes them after its deploy, with promote-only and this train's version, so a client
               # never reaches main ahead of the API it calls, and not at all when a repository or host stranded.
-              output("frontends-promotable", ",".join(f"{n}={plan['repos'][n]['sha']}" for n in plan.get("frontends_selected", [])))
+              # The frontends and shas the source stage archived for their gates, never the build's own list.
+              output("frontends-promotable", ",".join(f"{f['repo']}={f['sha']}" for f in trusted_record().get("frontends", [])))
 
 
           def cmd_promote_only():
@@ -1847,44 +2613,32 @@ jobs:
               the feed at the version (each repository read at its tag, at the given sha, or at the train tag before it), and
               an exact pin on any other package moves forward only to its newest release on the feed below the version, or
               to what main already carries, as the build did, so main carries what was packed."""
+              trusted_stage()
               manifest = load_manifest(os.environ["TRAIN_MANIFEST"])
               ref = train_ref()
               dry_run = os.environ.get("TRAIN_DRY_RUN", "true").lower() != "false"
-              version = os.environ.get("TRAIN_VERSION", "").strip()
-              if not VERSION.fullmatch(version):
-                  raise TrainError(f"promote-only needs the train version of an already-published train, got '{version}'")
-              if os.environ.get("TRAIN_REF_OVERRIDES", "").strip():
-                  raise TrainError("promote-only takes no ref overrides: it promotes the shas it is given")
-              targets = repo_assignments(os.environ.get("TRAIN_PROMOTE", ""), "promote-only entry", "sha")
-              if not targets:
-                  raise TrainError("promote-only needs at least one repo=sha entry")
-              unknown = sorted(set(targets) - {r["repo"] for r in manifest["repos"] + manifest["hosts"] +
-                                                   manifest["frontends"]})
-              if unknown:
-                  raise TrainError(f"promote-only names repositories that are not in the manifest: {', '.join(unknown)}")
+              version, targets = promote_only_inputs(manifest)
               host_names = {h["repo"] for h in manifest["hosts"]}
               frontend_names = {f["repo"] for f in manifest["frontends"]}
-              if set(targets) & frontend_names and set(targets) - frontend_names:
-                  # A frontend's main is its deploy and must follow its API's: it is promoted only in a call of its own, after
-                  # the deploy (the caller's frontends job), never beside a repository or host that may still strand.
-                  raise TrainError("promote-only promotes frontends in a call of their own, after the deploy; this call also "
-                                   f"names {', '.join(sorted(set(targets) - frontend_names))}. Promote those first, deploy, then "
-                                   f"promote {', '.join(sorted(set(targets) & frontend_names))}.")
-              # A dispatch input reaches git as an argument: only a commit id (hex) is accepted, never a ref name or an option.
-              not_sha = sorted(f"{n}={v}" for n, v in targets.items() if not re.fullmatch(r"[0-9a-fA-F]{7,40}", v))
-              if not_sha:
-                  raise TrainError(f"promote-only takes commit ids (7 to 40 hex digits), not: {', '.join(not_sha)}")
-              if WORK.exists():
-                  shutil.rmtree(WORK)
-              SRC.mkdir(parents=True)
+              # What the build stage discovered (untrusted data, checked below against the trusted ownership source), read
+              # before the work folder is cleared.
+              discovered = json.loads(DISCOVERY.read_text()) if DISCOVERY.exists() else None
+              for stale in (SRC, RELEASE, PLAN):
+                  if stale.is_dir():
+                      shutil.rmtree(stale)
+                  elif stale.exists():
+                      stale.unlink()
+              RELEASE.mkdir(parents=True)
               tag = f"train/{version}"
 
               repos, tagged_at, others, problems = {}, {}, {}, []
               # A host is cloned only when it is named: it produces no package, so it never says what the train shipped.
               for entry in manifest["repos"] + [h for h in manifest["hosts"] + manifest["frontends"] if h["repo"] in targets]:
                   name = entry["repo"]
-                  dest = checkout_dir(SRC, name)
-                  tip = clone(manifest["org"], name, ref, dest)
+                  # A repository of this stage's own: nothing the build stage ran touched it.
+                  dest = checkout_dir(RELEASE, name)
+                  trusted_clone(manifest["org"], name, [ref, "main"], dest)
+                  tip = git(["rev-parse", f"origin/{ref}"], cwd=dest, capture=True).strip()
                   tagged = bool(git(["tag", "--list", tag], cwd=dest, capture=True).strip())
                   if tagged:
                       tagged_at[name] = git(["rev-list", "-n", "1", tag], cwd=dest, capture=True).strip()
@@ -1898,7 +2652,9 @@ jobs:
                   try:
                       sha = git(["rev-parse", "--verify", "--quiet", f"{given}^{{commit}}"], cwd=dest, capture=True).strip()
                   except TrainError:
-                      problems.append(f"{name}: {given} is not a commit in {name}")
+                      # This repository holds only the ref, main and the train tags: a commit it lacks is on neither.
+                      problems.append(f"{name}: {given[:12]} is not on {ref} or main (no such commit there); promote-only "
+                                      f"only promotes what a train built from {ref}")
                       continue
                   if tagged:
                       problems.append(f"{name}: {tag} already exists; that repository was promoted")
@@ -1917,12 +2673,31 @@ jobs:
               if problems:
                   raise TrainError("promote-only refused, nothing was pushed:\n  " + "\n  ".join(problems))
 
+              registry = {}
+
               def packable_ids_at(name, sha):
-                  # Read each repository at the commit the train saw, never at the ref's current tip: a packable project
-                  # added since would otherwise be pinned to a version that train never published.
-                  dest = checkout_dir(SRC, name)
-                  git(["checkout", "-q", "--detach", sha], cwd=dest)
-                  return sorted(p["id"] for p in (describe_project(dest, c) for c in find_projects(dest)) if p["packable"])
+                  # Each repository's packable projects at the commit the train saw, never at the ref's current tip (a
+                  # packable project added since would otherwise be pinned to a version that train never published). Reading
+                  # them takes MSBuild, which runs the repository's code, so the build stage (no token) read them
+                  # (cmd_discover) and this stage takes its answer as data: it must be for exactly this commit, and every id
+                  # the feed has must belong to this repository by the trusted ownership source.
+                  entry = (discovered or {}).get(name)
+                  if not isinstance(entry, dict) or entry.get("sha") != sha or not isinstance(entry.get("ids"), list):
+                      raise TrainError(f"promote-only refused, nothing was pushed: the build stage did not discover {name}'s "
+                                       f"packages at {sha[:12]}")
+                  ids = sorted({str(i) for i in entry["ids"]})
+                  bad = [i for i in ids if not PACKAGE_ID.fullmatch(i)]
+                  if bad:
+                      raise TrainError(f"promote-only refused, nothing was pushed: {name}: not package ids: {', '.join(bad)}")
+                  for i in ids:
+                      if feed_versions(manifest["org"], i):
+                          if not registry:
+                              registry.update(package_registry(manifest["org"]))
+                          owner, how = package_owner(manifest, registry, i)
+                          if owner != name:
+                              raise TrainError(f"promote-only refused, nothing was pushed: {i} is {owner}'s ({how}), "
+                                               f"but the build stage found it in {name}")
+                  return ids
 
               # The train's packages are exactly the ones on the feed at its version: a train publishes only what changed, so
               # a repository it tagged or stranded may have shipped some of its packages and not others.
@@ -1965,26 +2740,23 @@ jobs:
               # Hosts last, as the train promotes them.
               names = [r["repo"] for r in manifest["repos"] + manifest["hosts"] + manifest["frontends"] if r["repo"] in targets]
               for name in names:
-                  repo, dest = repos[name], checkout_dir(SRC, name)
+                  repo, dest = repos[name], checkout_dir(RELEASE, name)
                   git(["checkout", "-q", "--detach", repo["sha"]], cwd=dest)
-                  if not is_ancestor(dest, repo["main"], repo["sha"]):
-                      # main is ahead by train commits only (checked above): record it as merged, keeping the given tree.
-                      repo["sha"] = train_commit(dest, ["merge", "-q", "-s", "ours", "--no-ff", "-m",
-                                                        f"[train {version}] reconcile main's train commits", repo["main"]])
-                      repo["train_commits"] = True
+                  # main ahead by train commits only (checked above) is recorded as merged, keeping the given tree.
                   carry = pins_at(dest, repo["carry_from"], manifest_ids) if repo.get("carry_from") else {}
-                  pins = pin_train_versions(dest, member_versions, newest(published, carry))
+                  reconcile = repo["main"] if not is_ancestor(dest, repo["main"], repo["sha"]) else None
+                  sha, pins, made = make_train_commits(dest, version, ref, reconcile, member_versions,
+                                                       newest(published, carry), True)
                   repo["pins"] = [list(p) for p in pins]
-                  if pins:
-                      repo["sha"] = commit_pins(dest, pins, version, member_versions)
-                      repo["train_commits"] = True
+                  if made:
+                      repo["sha"], repo["train_commits"] = sha, True
                   log(f"{name}: main {repo['main'][:12]} -> {repo['sha'][:12]} (from {repo['base'][:12]}"
                       f"{', with ' + str(len(pins)) + ' pin(s)' if pins else ''}), tag {tag}")
               plan = {"mode": "promote-only", "org": manifest["org"], "ref": ref, "version": version, "dry_run": dry_run,
                       "overrides": {}, "warnings": warnings, "repo_order": names, "selected": names,
                       "repo_edges": {n: [] for n in names}, "train_ids": sorted(train_ids), "versions": member_versions,
                       "repos": repos, "packages": [], "promoted": [], "stranded": [], "release_behind": [], "release_refused": []}
-              PLAN.write_text(json.dumps(plan, indent=2))
+              write_trusted_plan(plan)
               output("version", version)
               if dry_run:
                   log("Dry run: nothing pushed.")
@@ -1992,17 +2764,14 @@ jobs:
               promote_all(plan, names)
 
 
-          def cmd_record():
-              if not PLAN.exists():
-                  log("No plan was written; nothing to record.")
-                  return
-              plan = json.loads(PLAN.read_text())
-              mode = ("dry run" if plan["dry_run"] else "live") + (", promote-only" if plan.get("mode") == "promote-only" else "")
+          def summary_text(plan, dry_run, heading=""):
+              """The run's summary, from a plan: display only, never what a token acts on."""
+              mode = ("dry run" if dry_run else "live") + (", promote-only" if plan.get("mode") == "promote-only" else "")
               ref_line = (f"Ref `{plan['ref']}`" + (f" (split off `{plan['split_from']}`)" if plan.get("split_from") else "") +
                           f". Order: {' → '.join(plan['repo_order'])}.")
               if plan.get("overrides"):
                   ref_line += " Overrides (dry run only): " + ", ".join(f"`{n}={r}`" for n, r in sorted(plan["overrides"].items())) + "."
-              lines = [f"## Release train {plan['version']} ({mode})", "", ref_line, "",
+              lines = [f"## Release train {plan['version']} ({mode}){heading}", "", ref_line, "",
                        *[f"- ⚠️ {warning}" for warning in plan.get("warnings", [])], *([""] if plan.get("warnings") else []),
                        "| repo | in train | why | depends on | items |", "|---|---|---|---|---|"]
               for name in plan["repo_order"]:
@@ -2058,34 +2827,69 @@ jobs:
                   lines += [f"- {s['repo']} (built from `{s['base'][:12]}`): {s['reason']}" for s in plan["stranded"]]
                   lines += ["", "Finish them with the promote-only mode: version `" + plan["version"] + "`, promote-only `" +
                             ", ".join(f"{s['repo']}={s['base']}" for s in plan["stranded"]) + "`."]
-              text = "\n".join(lines) + "\n"
+              return "\n".join(lines) + "\n"
+
+
+          def write_summary(text):
               log(text)
               if os.environ.get("GITHUB_STEP_SUMMARY"):
                   with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as f:
                       f.write(text)
-              if not plan["dry_run"]:
-                  # Every repository this run tagged train/<version> gets a GitHub release on that tag, so the code of a
-                  # release is one link away and each pull request it shipped links back to it.
-                  for name in plan["promoted"]:
-                      github_release(plan, name)
-                  if plan.get("mode") != "promote-only":
-                      output("merryn-release", json.dumps(release_summary(plan), separators=(",", ":")))
+
+
+          def cmd_summary():
+              """The build job's own report of its plan and build (failures included), on its own page. It holds no token and
+              writes no output: the release job's record acts only on what that job verified."""
+              if not PLAN.exists():
+                  log("No plan was written; nothing to report.")
+                  return
+              plan = json.loads(PLAN.read_text())
+              write_summary(summary_text(plan, bool(plan.get("dry_run", True)), " (the build stage's report, not yet verified)"))
+
+
+          def cmd_record():
+              """The release job's record. It acts (a GitHub release per repository, the merryn-release output, the Merryn
+              record) only on the plan a trusted stage of this job wrote (read_trusted_plan), only for manifest repositories
+              that this job promoted, under the manifest's organization, and only when this run is live by its own input
+              (TRAIN_DRY_RUN), never by a plan's word. Without such a plan it writes a summary from the source stage's record
+              and does nothing else (coordinator:C155 review: the build's plan reaches this job, and its code writes it)."""
+              trusted_stage()
+              manifest = load_manifest(os.environ["TRAIN_MANIFEST"])
+              org = manifest["org"]
+              dry_run = os.environ.get("TRAIN_DRY_RUN", "true").lower() != "false"
+              plan = read_trusted_plan()
+              if plan is None or plan.get("org") != org:
+                  write_summary(source_summary(dry_run))
+                  return
+              write_summary(summary_text(plan, dry_run))
+              names = {e["repo"] for e in manifest["repos"] + manifest["hosts"] + manifest["frontends"]}
+              promoted = [n for n in plan.get("promoted", []) if n in names]
+              if dry_run:
+                  return
+              # Every repository this run tagged train/<version> gets a GitHub release on that tag, so the code of a
+              # release is one link away and each pull request it shipped links back to it.
+              for name in promoted:
+                  github_release(org, plan, name)
+              if plan.get("mode") == "promote-only":
+                  return
+              output("merryn-release", json.dumps(release_summary(org, plan, names), separators=(",", ":")))
               url = os.environ.get("MERRYN_URL", "")
               # A train that published and promoted is a release, and so is one whose only failure was stranding some
               # repositories (its packages are on the feed): the record names them. A dry run, a train that failed before
               # promoting, and a promote-only recovery (it finishes a release already recorded) are in the summary only.
-              published = os.environ.get("TRAIN_JOB_STATUS", "success") == "success" or plan.get("stranded")
-              if (url and not plan["dry_run"] and plan.get("mode") != "promote-only" and published and plan["promoted"]):
-                  record = {"release": plan["version"], "org": plan["org"], "ref": plan["ref"],
+              stranded = [s for s in plan.get("stranded", []) if s.get("repo") in names]
+              published = os.environ.get("TRAIN_JOB_STATUS", "success") == "success" or stranded
+              if url and published and promoted:
+                  record = {"release": plan["version"], "org": org, "ref": plan["ref"],
                             "repos": [{"repo": n, "sha": plan["repos"][n]["sha"], "items": plan["repos"][n].get("items", [])}
-                                      for n in plan["selected"]],
+                                      for n in plan["selected"] if n in names],
                             "hosts": [{"repo": n, "sha": plan["repos"][n]["sha"], "items": plan["repos"][n].get("items", [])}
-                                      for n in plan.get("hosts_selected", [])],
+                                      for n in plan.get("hosts_selected", []) if n in names],
                             "packages": [{"id": p["id"], "version": p["version"]} for p in plan["packages"]],
-                            "promoted": plan["promoted"], "stranded": [s["repo"] for s in plan.get("stranded", [])],
+                            "promoted": promoted, "stranded": [s["repo"] for s in stranded],
                             # The sha each stranded repository was built from: exactly the promote-only input that finishes
                             # it, so recovery copies it from the record rather than guessing a sha on the ref.
-                            "strandedFrom": {s["repo"]: s["base"] for s in plan.get("stranded", [])},
+                            "strandedFrom": {s["repo"]: s["base"] for s in stranded},
                             "run": os.environ.get("TRAIN_RUN_URL", "")}
                   request = urllib.request.Request(url, data=json.dumps(record).encode(), method="POST", headers={
                       "Content-Type": "application/json", "Authorization": f"Bearer {os.environ.get('MERRYN_TOKEN', '')}"})
@@ -2096,33 +2900,52 @@ jobs:
                       log(f"::warning::Could not record the train in Merryn: {error}")
 
 
-          def full_name(plan, name):
-              return name if "/" in name else f"{plan['org']}/{name}"
+          def source_summary(dry_run):
+              """The summary when this job verified nothing: the source stage's shas only."""
+              try:
+                  record = trusted_record()
+              except TrainError:
+                  record = {"repos": {}}
+              stamp_text = f", stamp {record['build']}.{record['revision']}" if record.get("build") is not None else ""
+              lines = [f"## Release train ({'dry run' if dry_run else 'live'}{stamp_text}): nothing verified", "",
+                       "The release stage has no plan it verified itself (the build failed or was refused, or verify did not "
+                       "run), so nothing was published, promoted, released or recorded here. The build job's summary has "
+                       "its own report.", "", "| repo | ref | sha |", "|---|---|---|"]
+              lines += [f"| {name} | {entry.get('ref')} | `{str(entry.get('sha'))[:12]}` |"
+                        for name, entry in record.get("repos", {}).items()]
+              return "\n".join(lines) + "\n"
 
 
-          def release_summary(plan):
+          def full_name(org, name):
+              """owner/name for a manifest repository, under the manifest's organization: never a name a plan supplies."""
+              if not REPO_NAME.fullmatch(str(name)):
+                  raise TrainError(f"{name!r} is not a repository name")
+              return f"{org}/{name}"
+
+
+          def release_summary(org, plan, names):
               """What this live train shipped, for the merryn-report job to send with the run's outcome: per repository its
               owner/name, the commit, the train/<version> tag, the previous train tag and the item keys its commit messages
               name since then. Promoted repositories first; the selected frontends follow flagged, since the caller promotes
               them after its deploy (the report keeps them only when their gates passed). Packages with their versions."""
               repos = []
-              for name in plan["promoted"]:
+              for name in [n for n in plan["promoted"] if n in names]:
                   repo = plan["repos"].get(name, {})
-                  repos.append({"repo": full_name(plan, name), "sha": repo.get("sha"), "tag": f"train/{plan['version']}",
+                  repos.append({"repo": full_name(org, name), "sha": repo.get("sha"), "tag": f"train/{plan['version']}",
                                 "previousTag": (repo.get("tag") or {}).get("tag"), "items": repo.get("items", [])})
               for name in plan.get("frontends_selected", []):
-                  if name in plan["promoted"]:
+                  if name in plan["promoted"] or name not in names:
                       continue
                   repo = plan["repos"].get(name, {})
                   # No tag yet: the caller's promote-only run tags it after the deploy, and may not.
-                  repos.append({"repo": full_name(plan, name), "sha": repo.get("sha"), "tag": None,
+                  repos.append({"repo": full_name(org, name), "sha": repo.get("sha"), "tag": None,
                                 "previousTag": (repo.get("tag") or {}).get("tag"), "items": repo.get("items", []), "frontend": True})
               return {"version": plan["version"], "ref": plan["ref"], "repos": repos,
-                      "packages": [{"name": p["id"], "version": p["version"], **({"repo": full_name(plan, p["repo"])} if p.get("repo") else {})}
+                      "packages": [{"name": p["id"], "version": p["version"], **({"repo": full_name(org, p["repo"])} if p.get("repo") else {})}
                                    for p in plan.get("packages", [])]}
 
 
-          def github_release(plan, name):
+          def github_release(org, plan, name):
               """Best effort: a GitHub release on train/<version>, its notes GitHub's own list of the pull requests merged since
               the previous train tag (each linked, and each pull request then shows the release), after the item keys the
               commits name. A release that exists already (a re-run) or a token without the right is a warning, never a failure."""
@@ -2144,7 +2967,7 @@ jobs:
               if previous:
                   body["previous_tag_name"] = previous
               api = os.environ.get("GITHUB_API_URL", "https://api.github.com").rstrip("/")
-              request = urllib.request.Request(f"{api}/repos/{full_name(plan, name)}/releases", data=json.dumps(body).encode(),
+              request = urllib.request.Request(f"{api}/repos/{full_name(org, name)}/releases", data=json.dumps(body).encode(),
                                                method="POST", headers={"Authorization": f"Bearer {token}",
                                                                        "Accept": "application/vnd.github+json",
                                                                        "Content-Type": "application/json"})
@@ -2163,8 +2986,10 @@ jobs:
                       f.write(f"{key}={value}\n")
 
 
-          COMMANDS = {"split": cmd_split, "plan": cmd_plan, "build": cmd_build, "publish": cmd_publish, "promote": cmd_promote,
-                      "promote-only": cmd_promote_only, "record": cmd_record}
+          COMMANDS = {"split": cmd_split, "source": cmd_source, "seal-handoff": cmd_seal_handoff,
+                      "unseal-handoff": cmd_unseal_handoff, "plan": cmd_plan, "build": cmd_build, "discover": cmd_discover,
+                      "seal-build": cmd_seal_build, "intake": cmd_intake, "verify": cmd_verify, "publish": cmd_publish,
+                      "promote": cmd_promote, "promote-only": cmd_promote_only, "summary": cmd_summary, "record": cmd_record}
 
           if __name__ == "__main__":
               if len(sys.argv) != 2 or sys.argv[1] not in COMMANDS:
@@ -2176,28 +3001,31 @@ jobs:
                   sys.exit(1)
           TRAIN_PY
 
-      - name: Split (cut this release off the ref)
-        if: ${{ inputs.split != '' && inputs.promote-only == '' }}
+      - uses: actions/download-artifact@v4
+        with:
+          name: release-train-handoff
+          path: ${{ runner.temp }}/handoff-archive
+
+      # The source job's digest, from its outputs: a handoff another job replaced is refused before anything is read.
+      - name: Unseal the source handoff
         env:
-          TRAIN_MANIFEST: caller/${{ inputs.manifest }}
-          REPOS_TOKEN: ${{ secrets.repos-token }}
-        run: python3 "$RUNNER_TEMP/train.py" split
+          TRAIN_ARCHIVE: ${{ runner.temp }}/handoff-archive/handoff.tar
+          TRAIN_ARCHIVE_DIGEST: ${{ needs.source.outputs.handoff-digest }}
+        run: python3 "$RUNNER_TEMP/train.py" unseal-handoff
 
       - name: Plan (clone, sort, select, stamp)
         id: plan
         if: ${{ inputs.promote-only == '' }}
         env:
-          TRAIN_MANIFEST: caller/${{ inputs.manifest }}
-          REPOS_TOKEN: ${{ secrets.repos-token }}
-          PACKAGES_TOKEN: ${{ secrets.packages-token }}
+          PACKAGES_TOKEN: ${{ github.token }}
         run: python3 "$RUNNER_TEMP/train.py" plan
 
       # Keyed on the cloned repositories' project files (no packages.lock.json: a lock file would pin every
       # Version="*" float to its last resolution). Off for a manifest with frontends (the plan's nuget-cache output): the
       # frontend-gates job runs untrusted npm code in the caller's cache scope, and the Actions cache answers to a job's
       # runtime token whatever its permissions, so such code could plant an entry (under a key this job will use, after an
-      # eviction, or from another branch) that a restore here would hand the build step and its tokens. Exact key only
-      # for the rest: no prefix restore.
+      # eviction, or from another branch) that a restore here would hand the build. Exact key only for the rest: no prefix
+      # restore.
       - name: Cache NuGet packages
         if: ${{ inputs.promote-only == '' && steps.plan.outputs.nuget-cache == 'on' }}
         uses: actions/cache@v4
@@ -2208,16 +3036,31 @@ jobs:
       - name: Build, test and pack into the local feed
         if: ${{ steps.plan.outputs.selected != '' }}
         env:
-          PACKAGES_TOKEN: ${{ secrets.packages-token }}
+          PACKAGES_TOKEN: ${{ github.token }}
         run: python3 "$RUNNER_TEMP/train.py" build
 
-      # The frontend-gates job's only input: each selected frontend's tree at its planned sha (archive_frontends).
-      - name: Upload the frontends' sources for their gates
-        if: ${{ steps.plan.outputs.frontends-matrix != '' && steps.plan.outputs.frontends-matrix != '[]' }}
+      - name: Discover the packages promote-only pins (recovery)
+        if: ${{ inputs.promote-only != '' }}
+        run: python3 "$RUNNER_TEMP/train.py" discover
+
+      # This job's own page: the plan and every failure, as the build stage saw them (unverified, and acted on by nothing).
+      - name: Summary
+        if: ${{ !cancelled() }}
+        run: python3 "$RUNNER_TEMP/train.py" summary
+
+      - name: Seal the build's output for the release job
+        id: seal
+        if: ${{ !cancelled() }}
+        env:
+          TRAIN_ARCHIVE: ${{ runner.temp }}/build-output/build.tar
+        run: python3 "$RUNNER_TEMP/train.py" seal-build
+
+      - name: Upload the build's output
+        if: ${{ !cancelled() && steps.seal.outputs.digest != '' }}
         uses: actions/upload-artifact@v4
         with:
-          name: release-train-${{ steps.plan.outputs.version }}-frontends
-          path: _train/frontends/*.tar
+          name: release-train-build
+          path: ${{ runner.temp }}/build-output/build.tar
           retention-days: 7
 
       - name: Upload the local feed (dry run)
@@ -2230,24 +3073,168 @@ jobs:
             _train/plan.json
           retention-days: 7
 
+  # THE SOURCE STAGE (trusted, coordinator:C155): a fresh runner, the reusable workflow's own script, and the repos token.
+  # It runs no file of any repository. It validates the caller's manifest (its organization is the caller's own, every
+  # name a plain repository name: the only destinations a token-carrying git command may name), cuts the split, fetches
+  # every repository into a bare repository of its own at the immutable sha its ref names, reads the stamp, and hands the
+  # build job one git bundle per repository with no checkout setting and no credential, sealed: its SHA-256 and the record
+  # of every sha and the stamp are this job's outputs, which no later job can change. It also archives each riding
+  # frontend for its gate, with its digest. Runs on a fresh runner, before any repository's code has run anywhere.
+  source:
+    needs: merryn-gate
+    if: ${{ !cancelled() && (needs.merryn-gate.result == 'success' || needs.merryn-gate.result == 'skipped') && (vars.ACTIONS_BUDGET_STATE != 'hard' || inputs.override) }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    outputs:
+      record: ${{ steps.source.outputs.record }}
+      handoff-digest: ${{ steps.seal.outputs.digest }}
+      frontends-matrix: ${{ steps.source.outputs.frontends-matrix }}
+    env:
+      TRAIN_WORK: ${{ github.workspace }}/_train
+      TRAIN_HANDOFF: ${{ github.workspace }}/_handoff
+      TRAIN_FRONTENDS: ${{ github.workspace }}/_frontends
+      TRAIN_MANIFEST: caller/${{ inputs.manifest }}
+      TRAIN_EXPECTED_ORG: ${{ github.repository_owner }}
+      TRAIN_REF: ${{ inputs.ref }}
+      TRAIN_REF_OVERRIDES: ${{ inputs.ref-overrides }}
+      TRAIN_SPLIT: ${{ inputs.split }}
+      TRAIN_DRY_RUN: ${{ inputs.dry-run }}
+      TRAIN_PROMOTE: ${{ inputs.promote-only }}
+      TRAIN_VERSION: ${{ inputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: caller
+          sparse-checkout: ${{ inputs.manifest }}
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+
+      - *train-script
+
+      - name: Split (cut this release off the ref)
+        if: ${{ inputs.split != '' && inputs.promote-only == '' }}
+        env:
+          REPOS_TOKEN: ${{ secrets.repos-token }}
+        run: python3 "$RUNNER_TEMP/train.py" split
+
+      - name: Source (fetch, resolve the immutable shas, stamp)
+        id: source
+        env:
+          REPOS_TOKEN: ${{ secrets.repos-token }}
+        run: python3 "$RUNNER_TEMP/train.py" source
+
+      - name: Seal the handoff
+        id: seal
+        env:
+          TRAIN_ARCHIVE: ${{ runner.temp }}/handoff-archive/handoff.tar
+        run: python3 "$RUNNER_TEMP/train.py" seal-handoff
+
+      - name: Upload the handoff for the build job
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-train-handoff
+          path: ${{ runner.temp }}/handoff-archive/handoff.tar
+          retention-days: 1
+
+      # The frontend-gates job's only input: each riding frontend's tree at the sha this job resolved (archive_frontends).
+      - name: Upload the frontends' sources for their gates
+        if: ${{ steps.source.outputs.frontends-matrix != '' && steps.source.outputs.frontends-matrix != '[]' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-train-frontends
+          path: _frontends/*.tar
+          retention-days: 7
+
+  # THE RELEASE STAGE (trusted, coordinator:C155): a fresh runner, the reusable workflow's own script, both tokens, and no
+  # file of any repository ever executed. It takes the build job's sealed output only when its SHA-256 is the build job's
+  # reported one, and then as data: `verify` checks it against the source job's record (the run, the ref, the stamp, every
+  # base sha) and the package registry (every package's id belongs to the repository that packed it; one the registry
+  # cannot place only by the caller's exact package-owners declaration), stages the packages it validated, fetches each
+  # selected repository fresh by URL and rebuilds the train's own commits itself, and requires them to be the very
+  # commits the build packed and tested. Only then does it publish what it staged and push from its own repositories,
+  # with no system or global git config, to approved destinations only. A dry run verifies too, and pushes nothing.
+  release:
+    needs: [source, train]
+    if: ${{ !cancelled() && needs.source.result == 'success' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    outputs:
+      # Never the build's own version output: only what this job verified or promoted.
+      version: ${{ steps.verify.outputs.version || steps.promote-only.outputs.version }}
+      hosts-promoted: ${{ steps.promote.outputs.hosts-promoted || steps.promote-only.outputs.hosts-promoted }}
+      frontends-promotable: ${{ steps.promote.outputs.frontends-promotable }}
+      merryn-release: ${{ steps.record.outputs.merryn-release }}
+    env:
+      TRAIN_WORK: ${{ github.workspace }}/_train
+      TRAIN_MANIFEST: caller/${{ inputs.manifest }}
+      TRAIN_EXPECTED_ORG: ${{ github.repository_owner }}
+      TRAIN_SOURCE_RECORD: ${{ needs.source.outputs.record }}
+      TRAIN_REF: ${{ inputs.ref }}
+      TRAIN_SPLIT: ${{ inputs.split }}
+      TRAIN_DRY_RUN: ${{ inputs.dry-run }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: caller
+          sparse-checkout: ${{ inputs.manifest }}
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+
+      # For `dotnet nuget push` only: a trusted stage refuses every other dotnet command.
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: ${{ inputs.dotnet-version }}
+
+      - *train-script
+
+      - uses: actions/download-artifact@v4
+        if: ${{ needs.train.outputs.build-digest != '' }}
+        with:
+          name: release-train-build
+          path: ${{ runner.temp }}/build-output
+
+      - name: Take in the build's output (digest checked, data only)
+        id: intake
+        if: ${{ needs.train.outputs.build-digest != '' }}
+        env:
+          TRAIN_ARCHIVE: ${{ runner.temp }}/build-output/build.tar
+          TRAIN_ARCHIVE_DIGEST: ${{ needs.train.outputs.build-digest }}
+        run: python3 "$RUNNER_TEMP/train.py" intake
+
+      # Whatever the build's outputs say: build code can write them, so they only have to agree with its plan (or this
+      # fails), and publish and promote follow this step's own selection.
+      - name: Verify the build's output and rebuild the train's commits
+        id: verify
+        if: ${{ needs.train.result == 'success' && inputs.promote-only == '' }}
+        env:
+          TRAIN_BUILD_SELECTED: ${{ needs.train.outputs.selected }}
+          TRAIN_BUILD_VERSION: ${{ needs.train.outputs.version }}
+          REPOS_TOKEN: ${{ secrets.repos-token }}
+          PACKAGES_TOKEN: ${{ secrets.packages-token }}
+        run: python3 "$RUNNER_TEMP/train.py" verify
+
       - name: Publish
-        if: ${{ !inputs.dry-run && steps.plan.outputs.selected != '' }}
+        if: ${{ !inputs.dry-run && steps.verify.outcome == 'success' && steps.verify.outputs.selected != '' }}
         env:
           PACKAGES_TOKEN: ${{ secrets.packages-token }}
         run: python3 "$RUNNER_TEMP/train.py" publish
 
       - name: Promote (fast-forward main, tag train/<version>)
         id: promote
-        if: ${{ !inputs.dry-run && steps.plan.outputs.selected != '' }}
+        if: ${{ !inputs.dry-run && steps.verify.outcome == 'success' && steps.verify.outputs.selected != '' }}
         env:
           REPOS_TOKEN: ${{ secrets.repos-token }}
+          PACKAGES_TOKEN: ${{ secrets.packages-token }}
         run: python3 "$RUNNER_TEMP/train.py" promote
 
       - name: Promote only (recovery for a stranded promotion)
         id: promote-only
-        if: ${{ inputs.promote-only != '' }}
+        if: ${{ inputs.promote-only != '' && needs.train.result == 'success' && steps.intake.outcome == 'success' }}
         env:
-          TRAIN_MANIFEST: caller/${{ inputs.manifest }}
           TRAIN_VERSION: ${{ inputs.version }}
           TRAIN_PROMOTE: ${{ inputs.promote-only }}
           REPOS_TOKEN: ${{ secrets.repos-token }}
@@ -2259,7 +3246,7 @@ jobs:
         if: ${{ always() }}
         env:
           REPOS_TOKEN: ${{ secrets.repos-token }}
-          TRAIN_JOB_STATUS: ${{ job.status }}
+          TRAIN_JOB_STATUS: ${{ (needs.train.result == 'success' && job.status == 'success') && 'success' || 'failure' }}
           TRAIN_RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
           MERRYN_URL: ${{ secrets.merryn-url }}
           MERRYN_TOKEN: ${{ secrets.merryn-token }}
@@ -2270,19 +3257,20 @@ jobs:
   # local feed or its checkouts) with the tokens the train publishes and pushes with. It reads the archive the plan made at
   # the sha the train will promote. Runs on a dry run too, so the proposal shows whether each frontend would ship.
   frontend-gates:
-    needs: train
-    if: ${{ !cancelled() && needs.train.result == 'success' && needs.train.outputs.frontends-matrix != '' && needs.train.outputs.frontends-matrix != '[]' }}
+    needs: source
+    if: ${{ !cancelled() && needs.source.result == 'success' && needs.source.outputs.frontends-matrix != '' && needs.source.outputs.frontends-matrix != '[]' }}
     runs-on: ubuntu-latest
     timeout-minutes: 60
     permissions: {}
     strategy:
       fail-fast: false
       matrix:
-        frontend: ${{ fromJSON(needs.train.outputs.frontends-matrix) }}
+        frontend: ${{ fromJSON(needs.source.outputs.frontends-matrix) }}
     name: gate ${{ matrix.frontend.repo }}
     env:
       FRONTEND_REPO: ${{ matrix.frontend.repo }}
       FRONTEND_SHA: ${{ matrix.frontend.sha }}
+      FRONTEND_DIGEST: ${{ matrix.frontend.digest }}
     steps:
       - uses: actions/download-artifact@v4
         with:
@@ -2294,12 +3282,18 @@ jobs:
           FRONTEND_ARCHIVES: ${{ runner.temp }}/frontends
         run: |
           python3 - <<'EXTRACT_PY'
-          """The frontend's tree at the sha the train will promote, into the workspace (so its .nvmrc can pick Node)."""
-          import os, tarfile
+          """The frontend's tree at the sha the train will promote, into the workspace (so its .nvmrc can pick Node). The
+          archive must be the one the source job made: its SHA-256 comes from that job's outputs (the matrix row), so an
+          archive another job replaced is refused."""
+          import hashlib, os, sys, tarfile
           from pathlib import Path
           tree = Path(os.environ["GITHUB_WORKSPACE"]) / "frontend"
+          archive = Path(os.environ["FRONTEND_ARCHIVES"]) / f"{os.environ['FRONTEND_REPO']}.tar"
+          digest = hashlib.sha256(archive.read_bytes()).hexdigest()
+          if digest != os.environ.get("FRONTEND_DIGEST", ""):
+              sys.exit(f"::error::{archive.name}: SHA-256 {digest} is not the source job's; nothing is gated")
           tree.mkdir(parents=True)
-          with tarfile.open(Path(os.environ["FRONTEND_ARCHIVES"]) / f"{os.environ['FRONTEND_REPO']}.tar") as tar:
+          with tarfile.open(archive) as tar:
               tar.extractall(tree, filter="data")
           EXTRACT_PY
 
@@ -2347,7 +3341,7 @@ jobs:
   # The train manager: the run's outcome on the train in Merryn (best effort; the holder can always record it with
   # record_train_run). Only for a run Merryn verified, and not for the caller's promote-only follow-up call.
   merryn-report:
-    needs: [merryn-gate, train, frontend-gates]
+    needs: [merryn-gate, source, train, release, frontend-gates]
     if: ${{ always() && needs.merryn-gate.result == 'success' && inputs.merryn-train != '' && inputs.promote-only == '' }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -2358,8 +3352,8 @@ jobs:
           MERRYN_API: ${{ inputs.merryn-api }}
           MERRYN_TRAIN: ${{ inputs.merryn-train }}
           MERRYN_DISPATCH: ${{ inputs.merryn-dispatch }}
-          TRAIN_CONCLUSION: ${{ needs.train.result }}
-          TRAIN_RELEASE: ${{ needs.train.outputs.merryn-release }}
+          TRAIN_CONCLUSION: ${{ (needs.source.result == 'success' && needs.train.result == 'success' && needs.release.result == 'success') && 'success' || ((needs.source.result == 'failure' || needs.train.result == 'failure' || needs.release.result == 'failure') && 'failure' || 'cancelled') }}
+          TRAIN_RELEASE: ${{ needs.release.outputs.merryn-release }}
           FRONTEND_GATES: ${{ needs.frontend-gates.result }}
         run: |
           cat > "$RUNNER_TEMP/merryn_report.py" <<'MERRYN_REPORT_PY'
