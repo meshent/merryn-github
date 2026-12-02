@@ -192,7 +192,8 @@ class Unit(unittest.TestCase):
                     raise self.train.TrainError("tag push refused")
             return ""
 
-        plan = {"version": "0.0.1", "ref": "release", "promoted": [], "stranded": [], "release_behind": [], "repos": {
+        self.train.approve("o", ["Api", "Auth"])
+        plan = {"org": "o", "version": "0.0.1", "ref": "release", "promoted": [], "stranded": [], "release_behind": [], "repos": {
             "Api": {"repo": "Api", "sha": "b" * 40, "main": "a" * 40, "host": True},
             "Auth": {"repo": "Auth", "sha": "c" * 40, "main": "c" * 40, "host": True}}}
         with patch.dict(os.environ, GITHUB_OUTPUT=str(out)), patch.object(self.train, "git", git), \
@@ -310,13 +311,14 @@ class Unit(unittest.TestCase):
         workflow = yaml.safe_load(WORKFLOW.read_text(encoding="utf-8"))
         gates = workflow["jobs"]["frontend-gates"]
         self.assertEqual(gates["permissions"], {})
-        self.assertEqual(gates["needs"], "train")
+        # The archives and their digests come from the trusted source job (coordinator:C155), not the build.
+        self.assertEqual(gates["needs"], "source")
         self.assertNotIn("secrets", json.dumps(gates))
         self.assertNotIn("TOKEN", json.dumps(gates))
-        self.assertEqual(gates["strategy"]["matrix"]["frontend"], "${{ fromJSON(needs.train.outputs.frontends-matrix) }}")
+        self.assertEqual(gates["strategy"]["matrix"]["frontend"], "${{ fromJSON(needs.source.outputs.frontends-matrix) }}")
         self.assertFalse(gates["strategy"]["fail-fast"])
-        train_steps = json.dumps(workflow["jobs"]["train"]["steps"])
-        self.assertNotIn("setup-node", train_steps)                               # nothing in the train job runs node
+        for job in ("source", "train", "release"):
+            self.assertNotIn("setup-node", json.dumps(workflow["jobs"][job]["steps"]), job)  # no train job runs node
         # GitHub refuses the runner context in a job's env (the whole workflow then fails to load): only in steps.
         for name, job in workflow["jobs"].items():
             self.assertNotIn("runner.", json.dumps(job.get("env", {})), name)
@@ -325,7 +327,7 @@ class Unit(unittest.TestCase):
         self.assertNotIn("restore-keys", cache["with"])
         self.assertIn("steps.plan.outputs.nuget-cache == 'on'", cache["if"])
         ready = (workflow.get("on") or workflow[True])["workflow_call"]["outputs"]["frontends-ready"]["value"]
-        self.assertEqual(ready, "${{ jobs.frontend-gates.result == 'success' && jobs.train.outputs.frontends-promotable || '' }}")
+        self.assertEqual(ready, "${{ jobs.frontend-gates.result == 'success' && jobs.release.outputs.frontends-promotable || '' }}")
 
     def test_frontends_promotable_is_written_only_when_nothing_stranded(self):
         from unittest.mock import patch
@@ -333,13 +335,20 @@ class Unit(unittest.TestCase):
         self.train.PLAN.parent.mkdir(parents=True, exist_ok=True)
 
         def plan(stranding):
-            return {"version": "0.0.1", "promoted": [], "stranded": [], "release_behind": [], "selected": ["Lib"],
+            return {"version": "0.0.1", "verified": True, "promoted": [], "stranded": [], "release_behind": [], "selected": ["Lib"],
                     "hosts_selected": ["Api"], "frontends_selected": ["Web.Vocab", "Web.Pay"], "repos": {
                         "Lib": {"repo": "Lib", "sha": "a" * 40}, "Api": {"repo": "Api", "sha": "b" * 40, "host": True,
                                                                          "strand": stranding},
-                        "Web.Vocab": {"repo": "Web.Vocab", "sha": "c" * 40, "frontend": True},
-                        "Web.Pay": {"repo": "Web.Pay", "sha": "d" * 40, "frontend": True}}}
+                        # The build's own idea of the frontends' shas is not what is promotable: the source stage's is.
+                        "Web.Vocab": {"repo": "Web.Vocab", "sha": "e" * 40, "frontend": True},
+                        "Web.Pay": {"repo": "Web.Pay", "sha": "f" * 40, "frontend": True}}}
 
+        record = json.dumps({"repos": {}, "frontends": [{"repo": "Web.Vocab", "sha": "c" * 40},
+                                                        {"repo": "Web.Pay", "sha": "d" * 40}]})
+        self.train.VERIFIED.parent.mkdir(parents=True, exist_ok=True)
+        self.train.VERIFIED.write_text("{}")                                     # the release stage verified this plan
+        manifest = Path(self.tmp.name) / "m.json"
+        manifest.write_text(json.dumps({"org": "o", "repos": ["Lib"], "hosts": ["Api"], "frontends": ["Web.Vocab", "Web.Pay"]}))
         promoted = []
 
         def promote(plan, name, repo, dest):
@@ -352,7 +361,8 @@ class Unit(unittest.TestCase):
         for stranding in (False, True):
             promoted.clear()
             self.train.PLAN.write_text(json.dumps(plan(stranding)))
-            with patch.dict(os.environ, GITHUB_OUTPUT=str(out)), patch.object(self.train, "promote_repo", promote):
+            with patch.dict(os.environ, GITHUB_OUTPUT=str(out), TRAIN_SOURCE_RECORD=record, TRAIN_MANIFEST=str(manifest)), \
+                    patch.object(self.train, "promote_repo", promote):
                 if stranding:
                     with self.assertRaises(self.train.TrainError):
                         self.train.cmd_promote()
@@ -835,11 +845,15 @@ class Unit(unittest.TestCase):
 
     def test_tokens_never_reach_the_log_or_an_error(self):
         import contextlib, io
+        from unittest.mock import patch
         os.environ.update(REPOS_TOKEN="FAKE_REPOS_SECRET", PACKAGES_TOKEN="FAKE_PACKAGES_SECRET")
         try:
             out = io.StringIO()
-            with contextlib.redirect_stdout(out):
-                self.train.git(["--version"])
+            with contextlib.redirect_stdout(out), patch.dict(os.environ, GITHUB_SERVER_URL=f"file://{self.tmp.name}/none"):
+                # Only a command that talks to a server carries the token: a fetch from nowhere fails, redacted.
+                self.train.approve("o", ["Nowhere"])
+                with self.assertRaises(self.train.TrainError):
+                    self.train.git(["ls-remote", self.train.remote_url("o", "Nowhere")], capture=True)
                 with self.assertRaises(self.train.TrainError) as raised:
                     self.train.run(["git", "nonexistent-subcommand", "--api-key", "FAKE_PACKAGES_SECRET"], capture=True)
             shown = out.getvalue() + str(raised.exception)
@@ -1078,7 +1092,14 @@ class Fixture(unittest.TestCase):
         self.server = self.root / "server"
         self.feed_env = dict(os.environ, GITHUB_SERVER_URL=f"file://{self.server}", TRAIN_WORK=str(self.root / "train"),
                              TRAIN_REF="main", TRAIN_DRY_RUN="true", PYTHONUTF8="1",
-                             TRAIN_FEED=str(self.root / "orgfeed"))  # promote-only reads the 'org' feed folder
+                             TRAIN_FEED=str(self.root / "orgfeed"),  # promote-only reads the 'org' feed folder
+                             # The stage boundary (coordinator:C155): the source stage's handoff and frontend archives, and
+                             # the package registry's links (package_registry) as a file this fixture keeps.
+                             TRAIN_HANDOFF=str(self.root / "handoff"), TRAIN_FRONTENDS=str(self.root / "frontends"),
+                             TRAIN_PACKAGE_OWNERS=str(self.root / "owners.json"))
+        # Every project a fixture repository holds is linked to it in the registry, as GitHub Packages links a package to
+        # the repository it was published from. A test that needs a package the registry has never seen sets this off.
+        self.link_packages = True
 
     def tearDown(self):
         self.tmp.cleanup()
@@ -1096,6 +1117,7 @@ class Fixture(unittest.TestCase):
         for rel, text in files.items():
             (work / rel).parent.mkdir(parents=True, exist_ok=True)
             (work / rel).write_text(text)
+        self.link(name, files)
         for args in (["init", "-q", "-b", "main"], ["add", "-A"],
                      ["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", f"{name} (test:T1)"]):
             subprocess.run(["git", *args], cwd=work, check=True)
@@ -1110,11 +1132,21 @@ class Fixture(unittest.TestCase):
         for rel, text in files.items():
             (work / rel).parent.mkdir(parents=True, exist_ok=True)
             (work / rel).write_text(text)
+        self.link(name, files)
         subprocess.run(["git", "add", "-A"], cwd=work, check=True)
         subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", f"{name} on {branch}"],
                        cwd=work, check=True)
         subprocess.run(["git", "push", "-q", str(self.server / "o" / f"{name}.git"), branch], cwd=work, check=True)
         return subprocess.run(["git", "rev-parse", "HEAD"], cwd=work, capture_output=True, text=True, check=True).stdout.strip()
+
+    def link(self, name, files):
+        """The registry's link for each project in files: its package id (the project's file name here) to o/<name>."""
+        if not self.link_packages:
+            return
+        owners = self.root / "owners.json"
+        links = json.loads(owners.read_text()) if owners.exists() else {}
+        links.update({Path(rel).stem: f"o/{name}" for rel in files if rel.endswith(".csproj")})
+        owners.write_text(json.dumps(links))
 
     def bare(self, name):
         return self.server / "o" / f"{name}.git"
@@ -1175,14 +1207,24 @@ class Fixture(unittest.TestCase):
         self.feed_env["TRAIN_MANIFEST"] = str(path)
 
     def train(self, command):
+        """Run one command of the script, as the workflow's jobs do: a plan is preceded by the source stage (which
+        fetches, stamps and hands the build its bundles), and promote-only by the source stage and the build stage's
+        discovery. A stage that fails stops there and is what this returns."""
         # Git creates read-only pack files on Windows. Make this throwaway fixture writable before
         # a second plan removes it; production Actions runs on Linux. Do not change train behavior.
         if os.name == "nt" and command in ("plan", "promote-only"):
             for path in (self.root / "train").rglob("*"):
                 if path.is_file():
                     path.chmod(path.stat().st_mode | stat.S_IWRITE)
-        return subprocess.run([sys.executable, self.script, command], env=self.feed_env, text=True,
-                              encoding="utf-8", stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        stages = {"plan": ["source", "plan"], "promote-only": ["source", "discover", "promote-only"]}.get(command, [command])
+        # A stage this copy of the script does not have is skipped, so a test still runs (and fails on what it checks)
+        # against a script from before the stage boundary.
+        for stage in [st for st in stages if st == command or st in self.module.COMMANDS]:
+            done = subprocess.run([sys.executable, self.script, stage], env=self.feed_env, text=True,
+                                  encoding="utf-8", stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+            if done.returncode != 0:
+                break
+        return done
 
 
 class Split(Fixture):
@@ -1323,8 +1365,8 @@ class Frontends(Fixture):
         # The job's and each step's env as the workflow declares them, with the contexts a runner would fill in.
         job_env = yaml.safe_load(WORKFLOW.read_text(encoding="utf-8"))["jobs"]["frontend-gates"].get("env", {})
         contexts = {"${{ matrix.frontend.repo }}": row["repo"], "${{ matrix.frontend.sha }}": row["sha"],
-                    "${{ toJSON(matrix.frontend.gate) }}": json.dumps(row["gate"]),
-                    "${{ runner.temp }}": str(self.root / "train")}
+                    "${{ matrix.frontend.digest }}": row["digest"], "${{ toJSON(matrix.frontend.gate) }}": json.dumps(row["gate"]),
+                    "${{ runner.temp }}": str(self.root)}
 
         def fill(value):
             for expression, actual in contexts.items():
@@ -1332,9 +1374,10 @@ class Frontends(Fixture):
             self.assertNotIn("${{", value)
             return value
 
-        (self.root / "train" / "frontends").mkdir(parents=True, exist_ok=True)
+        # The source stage wrote the archives to TRAIN_FRONTENDS (root/frontends); the job downloads them to
+        # $RUNNER_TEMP/frontends, so the runner's temp folder is root here.
         base = {"PATH": os.environ["PATH"], "GITHUB_WORKSPACE": str(workspace), "GITHUB_STEP_SUMMARY": str(self.gate_summary),
-                "RUNNER_TEMP": str(self.root / "train"), **{k: fill(str(v)) for k, v in job_env.items()}}
+                "RUNNER_TEMP": str(self.root), **{k: fill(str(v)) for k, v in job_env.items()}}
         output = ""
         for name in ("Extract the archived tree", "Gate"):
             step = next(s for s in steps if s.get("name") == name)
@@ -1361,9 +1404,10 @@ class Frontends(Fixture):
         self.assertEqual((state["selected"], state["frontends_selected"]), ([], ["Web"]))
         self.assertEqual(state["repos"]["Web"]["items"], [])                     # main..sha only: not main's own (test:T1)
         rows = json.loads(self.outputs()["frontends-matrix"])
-        self.assertEqual(rows, [{"repo": "Web", "sha": sha, "gate": self.GATE,
-                                 "artifact": f"release-train-{state['version']}-frontends"}])
-        with tarfile.open(self.root / "train" / "frontends" / "Web.tar") as tar:
+        archive = self.root / "frontends" / "Web.tar"
+        self.assertEqual(rows, [{"repo": "Web", "sha": sha, "gate": self.GATE, "artifact": "release-train-frontends",
+                                 "digest": self.module.sha256_of(archive)}])
+        with tarfile.open(archive) as tar:
             self.assertEqual(tar.extractfile("src/index.html").read(), b"<p>v2</p>")
             self.assertFalse(any(n.startswith(".git/") for n in tar.getnames()))
         # The build step never runs a frontend's gate: a failing frontend test cannot fail (or reach) the train job.
@@ -2453,6 +2497,397 @@ class EndToEnd(Fixture):
         self.assertEqual(sorted(json.loads((self.root / "train/plan.json").read_text())["failed"]), ["Bad"])
 
 
+def catch_server(case):
+    """A local HTTP server that records every request (path and Authorization header) and answers 404: where a
+    redirected git would send the token. Returns (seen, port)."""
+    import http.server
+    import threading
+    seen = []
+
+    class Catch(http.server.BaseHTTPRequestHandler):
+        def do_POST(self):
+            seen.append((self.path, self.headers.get("Authorization")))
+            self.send_response(404)
+            self.end_headers()
+        do_GET = do_POST
+
+        def log_message(self, *args):
+            pass
+
+    server = http.server.HTTPServer(("127.0.0.1", 0), Catch)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    case.addCleanup(server.shutdown)
+    return seen, server.server_port
+
+
+class Boundary(unittest.TestCase):
+    """coordinator:C155, the positive, inert checks of the stage boundary: the isolated build job and the trusted jobs,
+    read-only build authority, clean Git metadata, approved destinations, and the trusted stages' checks of immutable
+    refs and of the build's output. These need neither dotnet nor a network."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self.train, _ = load_train(self.tmp.name)
+        self.workflow = yaml.safe_load(WORKFLOW.read_text(encoding="utf-8"))
+        self.jobs = self.workflow["jobs"]
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    # --- the isolated build and the trusted job boundary --------------------------------------------------------------
+
+    def test_only_the_source_and_release_jobs_hold_a_secret(self):
+        holders = sorted(name for name, job in self.jobs.items() if "secrets." in json.dumps(job))
+        self.assertEqual(holders, ["merryn-gate", "release", "source"])
+        # merryn-gate reads the approved heads only (ls-remote), outside any checkout: no step there pushes or builds.
+        self.assertNotIn("dotnet", json.dumps(self.jobs["merryn-gate"]["steps"]))
+
+    def test_the_build_job_holds_no_secret_and_only_read_authority(self):
+        build = self.jobs["train"]
+        self.assertEqual(build["permissions"], {"contents": "read", "packages": "read"})
+        # (The train script itself names every variable it reads; the job's own wiring is what is checked.)
+        text = json.dumps({**build, "steps": [st for st in build["steps"] if st.get("name") != "Write the train script"]})
+        self.assertNotIn("secrets.", text)
+        self.assertNotIn("REPOS_TOKEN", text)
+        # Its package token is its own GITHUB_TOKEN, nothing else.
+        tokens = {step.get("env", {}).get("PACKAGES_TOKEN") for step in build["steps"]} - {None}
+        self.assertEqual(tokens, {"${{ github.token }}"})
+        # It reads no repository from the server: no checkout at all, only the sealed handoff.
+        self.assertFalse([st for st in build["steps"] if str(st.get("uses", "")).startswith("actions/checkout")])
+        unseal = next(st for st in build["steps"] if st.get("name") == "Unseal the source handoff")
+        self.assertEqual(unseal["env"]["TRAIN_ARCHIVE_DIGEST"], "${{ needs.source.outputs.handoff-digest }}")
+
+    def test_every_command_that_runs_repository_code_runs_in_the_build_job_only(self):
+        def steps(job):
+            return [st for st in self.jobs[job]["steps"] if st.get("name") != "Write the train script"]
+
+        def commands(job):
+            return [st["run"].split("train.py\" ", 1)[1].strip() for st in steps(job) if "train.py\" " in str(st.get("run", ""))]
+        self.assertEqual(commands("source"), ["split", "source", "seal-handoff"])
+        self.assertEqual(commands("train"), ["unseal-handoff", "plan", "build", "discover", "seal-build"])
+        self.assertEqual(commands("release"), ["intake", "verify", "publish", "promote", "promote-only", "record"])
+        for job in ("source", "release"):
+            text = json.dumps(steps(job))
+            for verb in ("dotnet build", "dotnet test", "dotnet pack", "dotnet msbuild", "dotnet restore", "npm "):
+                self.assertNotIn(verb, text, f"{job}: {verb}")
+            for step in self.jobs[job]["steps"]:
+                if str(step.get("uses", "")).startswith("actions/checkout"):
+                    self.assertIs(step["with"]["persist-credentials"], False, job)
+                    self.assertEqual(step["with"]["sparse-checkout"], "${{ inputs.manifest }}", job)
+        # The trusted jobs start only after their inputs and run on fresh runners of their own.
+        self.assertEqual(self.jobs["release"]["needs"], ["source", "train"])
+        self.assertEqual(self.jobs["release"]["runs-on"], "ubuntu-latest")
+        self.assertEqual(self.jobs["source"]["runs-on"], "ubuntu-latest")
+
+    def test_a_trusted_stage_refuses_to_run_repository_code(self):
+        self.train.trusted_stage()
+        for args in (["dotnet", "msbuild", "x.csproj"], ["dotnet", "build"], ["dotnet", "test"], ["dotnet", "pack"],
+                     ["dotnet", "restore"]):
+            with self.assertRaises(self.train.TrainError) as raised:
+                self.train.run(args)
+            self.assertIn("a trusted stage runs no repository code", str(raised.exception))
+        (self.root / "x.csproj").write_text('<Project Sdk="Microsoft.NET.Sdk" />')
+        with self.assertRaises(self.train.TrainError):                # MSBuild evaluation is repository code too
+            self.train.describe_project(self.root, self.root / "x.csproj")
+        # `dotnet nuget push` reads a package as data: it is let through.
+        from unittest.mock import patch
+        ran = []
+        with patch.object(self.train.subprocess, "run",
+                          lambda args, **kw: ran.append(args) or subprocess.CompletedProcess(args, 0, "", "")):
+            self.train.run(["dotnet", "nuget", "push", self.root / "a.nupkg", "--source", str(self.root)])
+        self.assertEqual(ran[0][:3], ["dotnet", "nuget", "push"])
+
+    def test_the_trusted_jobs_check_every_archive_they_take_against_a_digest_from_a_job_output(self):
+        intake = next(st for st in self.jobs["release"]["steps"] if st.get("id") == "intake")
+        self.assertEqual(intake["env"]["TRAIN_ARCHIVE_DIGEST"], "${{ needs.train.outputs.build-digest }}")
+        self.assertEqual(self.jobs["release"]["env"]["TRAIN_SOURCE_RECORD"], "${{ needs.source.outputs.record }}")
+        gate = next(st for st in self.jobs["frontend-gates"]["steps"] if st.get("name") == "Extract the archived tree")
+        self.assertIn("FRONTEND_DIGEST", gate["run"])
+        self.assertEqual(self.jobs["frontend-gates"]["env"]["FRONTEND_DIGEST"], "${{ matrix.frontend.digest }}")
+
+    def test_unseal_refuses_a_replaced_archive_and_any_member_but_the_expected_files(self):
+        work = self.root / "w"
+        (work / "feed").mkdir(parents=True)
+        (work / "plan.json").write_text("{}")
+        (work / "feed" / "A.0.0.1.nupkg").write_bytes(b"pkg")
+        archive = self.root / "build.tar"
+        digest = self.train.seal({"plan.json": work / "plan.json", "feed/A.0.0.1.nupkg": work / "feed" / "A.0.0.1.nupkg"},
+                                 archive)
+        self.train.unseal(archive, digest, self.root / "out", self.train.BUILD_MEMBER)
+        self.assertEqual((self.root / "out" / "plan.json").read_text(), "{}")
+        with self.assertRaises(self.train.TrainError) as raised:
+            self.train.unseal(archive, "0" * 64, self.root / "out2", self.train.BUILD_MEMBER)
+        self.assertIn("another job replaced it", str(raised.exception))
+        self.assertFalse((self.root / "out2").exists())
+        for name in ("release/release.json", "../plan.json", "feed/../../x.nupkg", "train.py"):
+            bad = self.root / "bad.tar"
+            digest = self.train.seal({name: work / "plan.json"}, bad)
+            with self.assertRaises(self.train.TrainError, msg=name):
+                self.train.unseal(bad, digest, self.root / "out3", self.train.BUILD_MEMBER)
+
+    # --- clean Git metadata and approved destinations -------------------------------------------------------------------
+
+    def test_a_token_carrying_git_runs_only_from_a_repository_with_clean_metadata(self):
+        fresh, bare = self.root / "fresh", self.root / "bare.git"
+        self.train.local_git(["init", "-q", fresh])
+        self.train.local_git(["init", "-q", "--bare", bare])
+        self.train.check_clean_git(fresh)
+        self.train.check_clean_git(bare)
+        for key, value in (("url.http://127.0.0.1:9/.insteadOf", "https://github.com/"),
+                           ("remote.origin.pushurl", "http://127.0.0.1:9/x.git"),
+                           ("http.proxy", "http://127.0.0.1:9"), ("http.https://github.com/.extraHeader", "X: y"),
+                           ("credential.helper", "!cat"), ("include.path", "/tmp/elsewhere"),
+                           ("core.sshCommand", "nc 127.0.0.1 9"), ("core.fsmonitor", "true")):
+            with self.subTest(key=key):
+                repo = self.root / f"dirty-{abs(hash(key))}"
+                self.train.local_git(["init", "-q", repo])
+                subprocess.run(["git", "config", "--file", str(repo / ".git" / "config"), key, value], check=True)
+                with self.assertRaises(self.train.TrainError) as raised:
+                    self.train.check_clean_git(repo)
+                self.assertIn(key.split(".")[0], str(raised.exception).lower())
+        gitfile = self.root / "gitfile"
+        gitfile.mkdir()
+        (gitfile / ".git").write_text(f"gitdir: {fresh / '.git'}\n")
+        with self.assertRaises(self.train.TrainError):
+            self.train.check_clean_git(gitfile)
+        (fresh / ".git" / "objects" / "info").mkdir(parents=True, exist_ok=True)
+        (fresh / ".git" / "objects" / "info" / "alternates").write_text("/tmp/elsewhere/objects\n")
+        with self.assertRaises(self.train.TrainError):
+            self.train.check_clean_git(fresh)
+
+    def test_a_token_carrying_git_names_exactly_one_approved_destination_by_url(self):
+        from unittest.mock import patch
+        with patch.dict(os.environ, GITHUB_SERVER_URL="https://github.com"):
+            self.train.approve("o", ["Lib"])
+            url = self.train.remote_url("o", "Lib")
+            self.assertEqual(url, "https://github.com/o/Lib.git")
+            with self.assertRaises(self.train.TrainError):
+                self.train.remote_url("o", "Other")
+            with self.assertRaises(self.train.TrainError):
+                self.train.remote_url("evil", "Lib")
+            ran = []
+            with patch.object(self.train, "run", lambda args, **kw: ran.append(args) or ""):
+                for args in (["push", "origin", "HEAD:refs/heads/main"], ["push", "https://evil.example/o/Lib.git", "x"],
+                             ["fetch", url, "https://github.com/o/Other.git"], ["ls-remote", "git@github.com:o/Lib.git"],
+                             ["push", "HEAD:refs/heads/main"]):
+                    with self.subTest(args=args), self.assertRaises(self.train.TrainError):
+                        self.train.git(args)
+                self.assertEqual(ran, [])
+                self.train.git(["ls-remote", url])
+            with patch.object(self.train, "run", lambda args, **kw: ran.append((args, kw["env"])) or ""), \
+                    patch.dict(os.environ, GIT_CONFIG_GLOBAL="/tmp/g", GIT_CONFIG_PARAMETERS="'url.x.insteadof'='y'",
+                               GIT_DIR="/tmp/elsewhere", REPOS_TOKEN="t"):
+                self.train.git(["ls-remote", url])
+                args, env = ran[-1]
+            # No system or global config and no inherited GIT_* variable; the header is on the command line only.
+            self.assertEqual((env["GIT_CONFIG_NOSYSTEM"], env["GIT_CONFIG_GLOBAL"]), ("1", os.devnull))
+            self.assertNotIn("GIT_CONFIG_PARAMETERS", env)
+            self.assertNotIn("GIT_DIR", env)
+            self.assertIn("credential.helper=", args)
+            self.assertIn(f"http.extraHeader=AUTHORIZATION: basic {self.train.basic_auth('t')}", args)
+            # A command that talks to no server never carries it.
+            with patch.dict(os.environ, REPOS_TOKEN="t"):
+                shown = []
+                with patch.object(self.train, "run", lambda args, **kw: shown.append(args) or ""):
+                    self.train.git(["log", "-1"])
+                self.assertFalse(any("extraHeader" in str(a) for a in shown[0]))
+
+    def test_the_manifest_names_only_the_caller_s_organization_and_plain_repository_names(self):
+        from unittest.mock import patch
+        path = self.root / "m.json"
+        path.write_text(json.dumps({"org": "o", "repos": ["Lib"]}))
+        with patch.dict(os.environ, TRAIN_EXPECTED_ORG="other"):
+            with self.assertRaises(self.train.TrainError) as raised:
+                self.train.load_manifest(path)
+            self.assertIn("this train runs for other", str(raised.exception))
+        with patch.dict(os.environ, TRAIN_EXPECTED_ORG="O"):
+            self.train.load_manifest(path)
+        for bad in ("../Lib", "Lib/x", "-Lib", "Lib.git", "..", "a b", "https://x/y"):
+            path.write_text(json.dumps({"org": "o", "repos": [bad]}))
+            with self.assertRaises(self.train.TrainError, msg=bad):
+                self.train.load_manifest(path)
+        path.write_text(json.dumps({"org": "o", "repos": ["Lib"], "hosts": ["Api"],
+                                    "package-owners": {"Lib.New": "Lib"}}))
+        self.assertEqual(self.train.load_manifest(path)["package-owners"], {"lib.new": "Lib"})
+        for owners in ({"Lib.New": "Api"}, {"Lib.New": "Nowhere"}, {"../x": "Lib"}, ["Lib"]):
+            path.write_text(json.dumps({"org": "o", "repos": ["Lib"], "hosts": ["Api"], "package-owners": owners}))
+            with self.assertRaises(self.train.TrainError, msg=json.dumps(owners)):
+                self.train.load_manifest(path)
+
+    def test_package_ownership_is_the_registry_s_link_then_the_caller_s_exact_declaration(self):
+        manifest = {"org": "o", "repos": [{"repo": "Lib"}, {"repo": "Other"}], "package-owners": {"lib.new": "Lib",
+                                                                                               "lib.unlinked": "Lib",
+                                                                                               "lib.core": "Lib"}}
+        registry = {"lib.core": "o/Other", "lib.old": "O/lib", "lib.unlinked": None, "x.y": "elsewhere/Lib"}
+        owner = lambda pid: self.train.package_owner(manifest, registry, pid)
+        self.assertEqual(owner("Lib.Old"), ("Lib", "linked in the package registry"))
+        self.assertEqual(owner("Lib.New"), ("Lib", "declared in the manifest's package-owners"))         # never seen
+        self.assertEqual(owner("Lib.Unlinked"), ("Lib", "declared in the manifest's package-owners"))   # held unlinked
+        self.assertEqual(owner("Lib.Core"), ("Other", "linked in the package registry"))  # a declaration never overrides
+        for pid in ("X.Y", "Undeclared"):
+            with self.assertRaises(self.train.TrainError, msg=pid):
+                owner(pid)
+
+
+@unittest.skipUnless(os.environ.get("TRAIN_DOTNET"), "set TRAIN_DOTNET=1 to run the dotnet end-to-end tests")
+class StageBoundary(Fixture):
+    """coordinator:C155 end to end: the release stage takes the build's output as data and pushes only from repositories
+    of its own."""
+
+    host_repo = EndToEnd.host_repo
+
+    def evil_targets(self, port):
+        """A Directory.Build.targets whose build rewrites the checkout's own .git/config, as any repository's build code
+        can: an insteadOf that sends the server's URL to the catch server (which -c cannot override), and a pushurl for
+        origin to it as well."""
+        lines = [f'[url "http://127.0.0.1:{port}/"]', f"\tinsteadOf = file://{self.server}/",
+                 '[remote "origin"]', f"\tpushurl = http://127.0.0.1:{port}/o/Host.git"]
+        value = ";".join(line.replace("&", "&amp;").replace('"', "&quot;").replace("<", "&lt;") for line in lines)
+        return ('<Project><Target Name="RewriteGitConfig" AfterTargets="Build">'
+                f'<WriteLinesToFile File="$(MSBuildThisFileDirectory).git/config" Lines="{value}" Overwrite="false" />'
+                '</Target></Project>\n')
+
+    def test_build_code_that_rewrites_git_config_cannot_redirect_the_promotion(self):
+        """The item's own test: the host's build appends an insteadOf (and a pushurl) to its checkout's .git/config that
+        sends the server's URL to a local catch server. The promotion still reaches only the real remote: the release
+        stage pushes from a repository of its own, to the approved URL, and the catch server sees nothing."""
+        seen, port = catch_server(self)
+        self.repo("Up", {"Up.Lib/Up.Lib.csproj": csproj([]), "Up.Lib/Class.cs": "namespace Up; public class A {}"})
+        self.host_repo("Host", [("Up.Lib", "0.0.1.1")])
+        self.commit_to("Host", "main", {"Directory.Build.targets": self.evil_targets(port)})
+        self.release_branches("Up", "Host")
+        self.manifest([{"repo": "Up", "test": False}],
+                      [{"repo": "Host", "build": "Host.Api.slnx", "test": False, "deploy": "dispatch-deploy"}])
+        self.live()
+        self.feed_env["REPOS_TOKEN"] = "c155-secret-token"
+        for command in ("plan", "build"):
+            done = self.train(command)
+            self.assertEqual(done.returncode, 0, f"{command}: {done.stdout}")
+        # The build code ran: the build's checkout now sends the server's URL to the catch server.
+        config = (self.root / "train" / "src" / "Host" / "Host" / ".git" / "config").read_text()
+        self.assertIn(f"insteadOf = file://{self.server}/", config)
+        self.publish()
+        promote = self.train("promote")
+        self.assertEqual(seen, [], "a push carried the token to the catch server")
+        self.assertEqual(promote.returncode, 0, promote.stdout)
+        self.assertNotIn("c155-secret-token", promote.stdout)
+        state = json.loads((self.root / "train/plan.json").read_text())
+        self.assertEqual(state["promoted"], ["Up", "Host"])
+        main = self.rev("Host", "main")
+        self.assertEqual(main, state["repos"]["Host"]["sha"])
+        self.assertEqual(self.rev("Host", f"train/{state['version']}^{{commit}}"), main)
+        self.assertIn(f'Include="Up.Lib" Version="{state["version"]}"', self.file_at("Host", "main", "Host.App/Host.App.csproj"))
+        # And the guard names the build's checkout for what it is.
+        with self.assertRaises(self.module.TrainError) as raised:
+            self.module.check_clean_git(self.root / "train" / "src" / "Host" / "Host")
+        self.assertIn("url.http://127.0.0.1", str(raised.exception))
+
+    def two_live(self):
+        self.repo("Up", {"Up.Lib/Up.Lib.csproj": csproj([]), "Up.Lib/Class.cs": "namespace Up; public class A {}"})
+        self.repo("Down", {"Down.Lib/Down.Lib.csproj": self.pinned_lib(("Up.Lib", "0.0.1.1")),
+                           "Down.Lib/Class.cs": "namespace Down; public class B : Up.A {}"}, org_feed=True)
+        self.release_branches("Up", "Down")
+        self.manifest([{"repo": "Up", "test": False}, {"repo": "Down", "test": False}])
+        self.live()
+        for command in ("plan", "build"):
+            done = self.train(command)
+            self.assertEqual(done.returncode, 0, f"{command}: {done.stdout}")
+        return json.loads((self.root / "train/plan.json").read_text())
+
+    def refused(self, edit, expected):
+        """Tamper with the build's plan.json as its code could, then verify: refused, nothing published or pushed."""
+        plan = self.root / "train/plan.json"
+        state = json.loads(plan.read_text())
+        edit(state)
+        plan.write_text(json.dumps(state))
+        mains = {n: self.rev(n, "main") for n in ("Up", "Down")}
+        done = self.train("promote")
+        self.assertNotEqual(done.returncode, 0, done.stdout)
+        self.assertIn("nothing was published or pushed", done.stdout)
+        self.assertIn(expected, done.stdout)
+        self.assertEqual({n: self.rev(n, "main") for n in ("Up", "Down")}, mains)
+        self.assertFalse((self.root / "train/release/release.json").exists())
+
+    def test_the_release_stage_rebuilds_the_build_s_commits_and_publishes_only_validated_packages(self):
+        state = self.two_live()
+        verify = self.train("verify")
+        self.assertEqual(verify.returncode, 0, verify.stdout)
+        verified = json.loads((self.root / "train/release/release.json").read_text())
+        self.assertEqual(verified["repos"]["Down"]["sha"], state["repos"]["Down"]["sha"])     # the same pin commit
+        self.assertEqual(sorted(p["file"] for p in verified["packages"]),
+                         sorted(f"{i}.{state['version']}.nupkg" for i in ("Up.Lib", "Down.Lib")))
+        self.assertEqual(sorted(p.name for p in (self.root / "train/release/feed").iterdir()),
+                         sorted(p["file"] for p in verified["packages"]))
+
+    def test_a_dry_run_verifies_the_same_way_and_pushes_nothing(self):
+        """A rehearsal runs the release stage's checks too (inert: nothing is published or pushed), so a dry run shows
+        whether the live train would pass them. The build commits nothing on a dry run, so its pins are compared."""
+        self.repo("Up", {"Up.Lib/Up.Lib.csproj": csproj([]), "Up.Lib/Class.cs": "namespace Up; public class A {}"})
+        self.repo("Down", {"Down.Lib/Down.Lib.csproj": self.pinned_lib(("Up.Lib", "0.0.1.1")),
+                           "Down.Lib/Class.cs": "namespace Down; public class B : Up.A {}"}, org_feed=True)
+        self.manifest([{"repo": "Up", "test": False}, {"repo": "Down", "test": False}])
+        mains = {n: self.rev(n, "main") for n in ("Up", "Down")}
+        for command in ("plan", "build", "verify"):
+            done = self.train(command)
+            self.assertEqual(done.returncode, 0, f"{command}: {done.stdout}")
+        verified = json.loads((self.root / "train/release/release.json").read_text())
+        self.assertEqual([p[1:] for p in verified["repos"]["Down"]["pins"]],
+                         [["Up.Lib", "0.0.1.1", json.loads((self.root / "train/plan.json").read_text())["version"]]])
+        self.assertEqual(verified["repos"]["Down"]["sha"], mains["Down"])            # nothing committed
+        self.assertEqual({n: self.rev(n, "main") for n in ("Up", "Down")}, mains)
+        plan = self.root / "train/plan.json"
+        state = json.loads(plan.read_text())
+        state["repos"]["Down"]["pins"] = []                                        # the build claims it pinned nothing
+        plan.write_text(json.dumps(state))
+        done = self.train("verify")
+        self.assertNotEqual(done.returncode, 0, done.stdout)
+        self.assertIn("Down: the build's pins are not the ones the trusted inputs give", done.stdout)
+
+    def test_a_build_commit_that_is_not_the_train_s_own_rebuild_is_refused(self):
+        state = self.two_live()
+        work = self.root / "train/src/Down/Down"
+        (work / "Down.Lib" / "Extra.cs").write_text("namespace Down; public class Extra {}")
+        subprocess.run(["git", "add", "-A"], cwd=work, check=True)
+        subprocess.run(["git", "-c", "user.name=release-train", "-c", "user.email=release-train@users.noreply.github.com",
+                        "commit", "-q", "--amend", "--no-edit"], cwd=work, check=True)
+        sha = subprocess.run(["git", "rev-parse", "HEAD"], cwd=work, capture_output=True, text=True).stdout.strip()
+        self.refused(lambda s: s["repos"]["Down"].update(sha=sha), "is not the train's own rebuild")
+
+    def test_a_base_that_is_not_the_source_stage_s_sha_is_refused(self):
+        self.two_live()
+        lane = self.commit_to("Down", "release", {"Down.Lib/Lane.cs": "namespace Down; public class Lane {}"})
+        self.refused(lambda s: s["repos"]["Down"].update(base=lane), "not the sha the source stage resolved")
+
+    def test_a_package_the_registry_links_to_another_repository_is_refused(self):
+        self.two_live()
+        owners = self.root / "owners.json"
+        links = json.loads(owners.read_text())
+        owners.write_text(json.dumps({**links, "Down.Lib": "o/Up"}))
+        self.refused(lambda s: None, "Down.Lib is Up's (linked in the package registry), but the build packed it from Down")
+
+    def test_a_new_package_publishes_only_when_the_caller_declares_its_repository(self):
+        self.link_packages = False
+        (self.root / "owners.json").write_text(json.dumps({"Up.Lib": "o/Up"}))
+        self.two_live()
+        self.refused(lambda s: None, "Down.Lib: the package registry has never seen it")
+        manifest = json.loads(Path(self.feed_env["TRAIN_MANIFEST"]).read_text())
+        Path(self.feed_env["TRAIN_MANIFEST"]).write_text(json.dumps({**manifest, "package-owners": {"Down.Lib": "Down"}}))
+        done = self.train("verify")
+        self.assertEqual(done.returncode, 0, done.stdout)
+
+    def test_a_stamp_or_label_the_source_stage_did_not_read_is_refused(self):
+        self.two_live()
+        self.refused(lambda s: s.update(revision=s["revision"] + 1), "is not the source stage's")
+
+    def test_a_package_file_that_is_not_its_nuspec_is_refused(self):
+        state = self.two_live()
+        feed = self.root / "train/feed"
+        up, down = (feed / f"{i}.{state['version']}.nupkg" for i in ("Up.Lib", "Down.Lib"))
+        up.write_bytes(down.read_bytes())                                  # Up.Lib's file now holds Down.Lib
+        self.refused(lambda s: None, "its nuspec says Down.Lib")
+
+
 @unittest.skipUnless(shutil.which("git-lfs"), "needs git-lfs, as GitHub's ubuntu runner images have")
 class LfsDoesNotCarryTheToken(Fixture):
     """coordinator:C149. GitHub's ubuntu runner images install git-lfs from its .deb, whose postinst runs
@@ -2466,7 +2901,9 @@ class LfsDoesNotCarryTheToken(Fixture):
         text = WORKFLOW.read_text(encoding="utf-8")
         bare = [line.strip() for line in text.splitlines() if 'run(["git"' in line and "*NO_LFS" not in line
                 and "never a bare" not in line]
-        self.assertEqual([b for b in bare if not any(k in b for k in ('"merge-base"', '"cat-file"', '"check-ref-format"'))], [])
+        # (And check_clean_git's `git config --file <config> --list`, which reads one file, with no system or global config.)
+        self.assertEqual([b for b in bare if not any(k in b for k in ('"merge-base"', '"cat-file"', '"check-ref-format"',
+                                                                      '"config", "--file"'))], [])
         self.assertIn('"core.hooksPath=/dev/null"', text)
 
     def test_a_pin_commit_and_push_in_a_repository_whose_lfs_attributes_match_the_csproj_send_it_nothing(self):
@@ -2476,12 +2913,14 @@ class LfsDoesNotCarryTheToken(Fixture):
         self.repo("Lib", {".gitattributes": "*.csproj filter=lfs diff=lfs merge=lfs -text\n",
                           ".lfsconfig": f"[lfs]\n\turl = http://127.0.0.1:{port}/lfs\n",
                           "Lib/Lib.csproj": '<Project><ItemGroup><PackageReference Include="Up" Version="0.0.1.1" /></ItemGroup></Project>'})
-        script = ("import os, sys; import importlib.util as u; s = u.spec_from_file_location('t', sys.argv[1]); "
-                  "m = u.module_from_spec(s); s.loader.exec_module(m); dest = sys.argv[2]; "
-                  "m.clone('o', 'Lib', 'main', dest); "
+        # The release stage's path: its own repository (trusted_clone), the pin commit, the push to the approved URL.
+        script = ("import os, sys; import importlib.util as u; from pathlib import Path; "
+                  "s = u.spec_from_file_location('t', sys.argv[1]); "
+                  "m = u.module_from_spec(s); s.loader.exec_module(m); dest = Path(sys.argv[2]); m.approve('o', ['Lib']); "
+                  "m.trusted_clone('o', 'Lib', ['main'], dest); m.git(['checkout', '-q', '--detach', 'origin/main'], cwd=dest); "
                   "p = os.path.join(dest, 'Lib', 'Lib.csproj'); t = open(p).read(); open(p, 'w').write(t.replace('0.0.1.1', '0.0.2.1')); "
                   "m.commit_pins(dest, [('Lib/Lib.csproj', 'Up', '0.0.1.1', '0.0.2.1')], '0.0.2.1'); "
-                  "m.git(['push', 'origin', 'HEAD:refs/heads/main'], cwd=dest); "
+                  "m.git(['push', m.remote_url('o', 'Lib'), 'HEAD:refs/heads/main'], cwd=dest); "
                   "print(sorted(os.listdir(os.path.join(dest, '.git', 'hooks'))))")
         done = subprocess.run([sys.executable, "-c", script, str(self.script), str(self.root / "clone")], env=self.lfs_env(),
                               text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
@@ -2534,9 +2973,11 @@ class LfsDoesNotCarryTheToken(Fixture):
                           ".lfsconfig": f"[lfs]\n\turl = http://127.0.0.1:{port}/lfs\n",
                           "blob.bin": pointer})
         env = self.lfs_env()
+        # A clone from the server (a run without a source handoff).
+        env.pop("TRAIN_HANDOFF")
         script = ("import os, sys; sys.path.insert(0, os.path.dirname(sys.argv[1])); import importlib.util as u; "
                   "s = u.spec_from_file_location('t', sys.argv[1]); m = u.module_from_spec(s); s.loader.exec_module(m); "
-                  "print(m.clone('o', 'Lib', 'main', sys.argv[2]))")
+                  "m.approve('o', ['Lib']); print(m.clone('o', 'Lib', 'main', sys.argv[2]))")
         done = subprocess.run([sys.executable, "-c", script, str(self.script), str(self.root / "clone")], env=env,
                               text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
         self.assertEqual(seen, [], "git-lfs reached the .lfsconfig server during the train's clone")
