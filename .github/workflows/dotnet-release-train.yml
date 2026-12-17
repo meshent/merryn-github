@@ -153,6 +153,9 @@ on:
       hosts-promoted:
         description: "The hosts whose main this run moved, comma-separated (empty when none, and on a dry run): the caller's cue to deploy once"
         value: ${{ jobs.train.outputs.hosts-promoted }}
+      published-packages:
+        description: "The name of this run's artifact holding exactly the packages the live train pushed to its feed (empty on a dry run, when nothing shipped, and when the publish failed). For a caller that also pushes some of them to another feed, e.g. nuget.org through Trusted Publishing: a caller job with `id-token: write` downloads it, so this workflow never asks for an OIDC token itself"
+        value: ${{ jobs.train.outputs.published-packages }}
       frontends-ready:
         description: "repo=sha entries, comma-separated: the manifest's frontends this live train selected, set only when every one's gate passed in the frontend-gates job and the train promoted every repository and host it selected (empty on a dry run, when none rode, when a gate failed, or when anything stranded). The caller promotes them after its deploy by calling this workflow again with promote-only set to this and version to the train version"
         value: ${{ jobs.frontend-gates.result == 'success' && jobs.train.outputs.frontends-promotable || '' }}
@@ -335,6 +338,7 @@ jobs:
       frontends-matrix: ${{ steps.plan.outputs.frontends-matrix }}
       frontends-promotable: ${{ steps.promote.outputs.frontends-promotable }}
       merryn-release: ${{ steps.record.outputs.merryn-release }}
+      published-packages: ${{ steps.published.outputs.artifact }}
     env:
       TRAIN_WORK: ${{ github.workspace }}/_train
       TRAIN_REF: ${{ inputs.ref }}
@@ -2235,6 +2239,22 @@ jobs:
         env:
           PACKAGES_TOKEN: ${{ secrets.packages-token }}
         run: python3 "$RUNNER_TEMP/train.py" publish
+
+      # The packages the publish step just pushed, for the caller (output published-packages). Only after a successful
+      # publish, so a caller never re-publishes a half-train elsewhere.
+      - name: Upload the published packages
+        if: ${{ !inputs.dry-run && steps.plan.outputs.selected != '' }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-train-${{ steps.plan.outputs.version }}-published
+          path: _train/feed/*.nupkg
+          if-no-files-found: error
+          retention-days: 7
+
+      - name: Name the published packages' artifact
+        id: published
+        if: ${{ !inputs.dry-run && steps.plan.outputs.selected != '' }}
+        run: echo "artifact=release-train-${{ steps.plan.outputs.version }}-published" >> "$GITHUB_OUTPUT"
 
       - name: Promote (fast-forward main, tag train/<version>)
         id: promote
