@@ -53,9 +53,12 @@ class Workflow(unittest.TestCase):
     def test_the_gate_is_the_first_job_and_the_train_needs_it(self):
         self.assertIn("merryn-gate", self.jobs)
         self.assertNotIn("needs", self.jobs["merryn-gate"])
-        needs = self.jobs["train"].get("needs")
+        # The source job is the train's first (coordinator:C155): the build and release jobs need it in turn.
+        needs = self.jobs["source"].get("needs")
         self.assertIn("merryn-gate", [needs] if isinstance(needs, str) else (needs or []))
-        cond = self.jobs["train"]["if"]
+        self.assertEqual(self.jobs["train"]["needs"], "source")
+        self.assertEqual(self.jobs["release"]["needs"], ["source", "train"])
+        cond = self.jobs["source"]["if"]
         # A failed gate stops the train; a skipped one (no train named, none required) lets it run as before.
         self.assertIn("needs.merryn-gate.result == 'success'", cond)
         self.assertIn("needs.merryn-gate.result == 'skipped'", cond)
@@ -67,14 +70,17 @@ class Workflow(unittest.TestCase):
         self.assertIn("inputs.merryn-train != ''", cond)
 
     def test_two_dispatches_of_one_project_queue_behind_each_other(self):
-        group = self.jobs["train"]["concurrency"]
+        # Workflow-level: the train is several jobs, and a job-level group would let another run in between them.
+        group = workflow()["concurrency"]
+        for name, job in self.jobs.items():
+            self.assertNotIn("concurrency", job, name)
         self.assertEqual(group["group"], "release-train-${{ inputs.merryn-project || github.repository_owner }}")
         self.assertIs(group["cancel-in-progress"], False)
 
     def test_the_outcome_is_reported_after_the_train_whatever_it_was(self):
         report = self.jobs["merryn-report"]
         # After the frontend gates too, so a live train's report names a frontend only when its gate passed.
-        self.assertEqual(sorted(report["needs"]), ["frontend-gates", "merryn-gate", "train"])
+        self.assertEqual(sorted(report["needs"]), ["frontend-gates", "merryn-gate", "release", "source", "train"])
         self.assertIn("always()", report["if"])
         self.assertIn("needs.merryn-gate.result == 'success'", report["if"])
 
