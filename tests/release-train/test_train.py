@@ -2652,8 +2652,13 @@ class Boundary(unittest.TestCase):
                     self.assertEqual(step["with"]["sparse-checkout"], "${{ inputs.manifest }}", job)
         # The trusted jobs start only after their inputs and run on fresh runners of their own.
         self.assertEqual(self.jobs["release"]["needs"], ["source", "train"])
-        self.assertEqual(self.jobs["release"]["runs-on"], "ubuntu-latest")
-        self.assertEqual(self.jobs["source"]["runs-on"], "ubuntu-latest")
+        self.assertEqual(self.jobs["release"]["runs-on"], "${{ inputs.control-runner }}")
+        self.assertEqual(self.jobs["source"]["runs-on"], "${{ inputs.control-runner }}")
+        self.assertNotEqual(self.jobs["train"]["runs-on"], self.jobs["source"]["runs-on"])  # never the build's runner input
+        on = self.workflow.get("on", self.workflow.get(True))
+        control = on["workflow_call"]["inputs"]["control-runner"]
+        self.assertEqual(control["default"], "ubuntu-latest")
+        self.assertIn("FRESH", control["description"])
 
     def test_a_trusted_stage_refuses_to_run_repository_code(self):
         self.train.trusted_stage()
