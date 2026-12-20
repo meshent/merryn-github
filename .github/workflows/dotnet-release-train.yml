@@ -125,6 +125,10 @@ on:
         description: The runner label the train job runs on. The host test suites are CPU-bound, so a larger runner shortens the train roughly in proportion to its cores
         type: string
         default: ubuntu-latest
+      control-runner:
+        description: "The runner label every other job runs on: merryn-gate, source, release, frontend-gates and merryn-report. Source and release hold the repos and packages tokens and must start on a FRESH machine that no repository's code has touched (coordinator:C155), so name only an ephemeral runner here: GitHub-hosted, or a self-hosted runner that gives every job a new container or VM (for example a Container Apps job runner)"
+        type: string
+        default: ubuntu-latest
       merryn-api:
         description: "The Merryn API base the merryn-gate job asks, as dispatch_train passed it (its merryn-api input); the repository keeps no Merryn address or secret"
         type: string
@@ -200,7 +204,7 @@ jobs:
   # With require-merryn-train off and no train passed, the job is skipped and the train runs as before.
   merryn-gate:
     if: ${{ inputs.require-merryn-train || inputs.merryn-train != '' }}
-    runs-on: ubuntu-latest
+    runs-on: ${{ inputs.control-runner }}
     timeout-minutes: 5
     permissions:
       contents: read
@@ -3086,7 +3090,7 @@ jobs:
   source:
     needs: merryn-gate
     if: ${{ !cancelled() && (needs.merryn-gate.result == 'success' || needs.merryn-gate.result == 'skipped') && (vars.ACTIONS_BUDGET_STATE != 'hard' || inputs.override) }}
-    runs-on: ubuntu-latest
+    runs-on: ${{ inputs.control-runner }}
     timeout-minutes: 30
     permissions:
       contents: read
@@ -3161,7 +3165,7 @@ jobs:
   release:
     needs: [source, train]
     if: ${{ !cancelled() && needs.source.result == 'success' }}
-    runs-on: ubuntu-latest
+    runs-on: ${{ inputs.control-runner }}
     timeout-minutes: 60
     permissions:
       contents: read
@@ -3279,7 +3283,7 @@ jobs:
   frontend-gates:
     needs: source
     if: ${{ !cancelled() && needs.source.result == 'success' && needs.source.outputs.frontends-matrix != '' && needs.source.outputs.frontends-matrix != '[]' }}
-    runs-on: ubuntu-latest
+    runs-on: ${{ inputs.control-runner }}
     timeout-minutes: 60
     permissions: {}
     strategy:
@@ -3363,7 +3367,7 @@ jobs:
   merryn-report:
     needs: [merryn-gate, source, train, release, frontend-gates]
     if: ${{ always() && needs.merryn-gate.result == 'success' && inputs.merryn-train != '' && inputs.promote-only == '' }}
-    runs-on: ubuntu-latest
+    runs-on: ${{ inputs.control-runner }}
     timeout-minutes: 5
     permissions: {}
     steps:
