@@ -224,8 +224,23 @@ Failed!  - Failed:     4, Passed:  9391, Skipped:     0, Total:  9395, Duration:
             "/w/src/Lib/Down.csproj : error NU1605: Warning As Error: Detected package downgrade [/w/src/Lib/All.slnx]",
             "MSBUILD : error MSB1009: Project file does not exist.", "Build FAILED.", "    2 Error(s)"]) + "\n")
         self.assertEqual([(f.get("project"), f["code"]) for f in found],
-                         [("meshNet.Api", "CS0535"), ("All.slnx", "NU1605"), (None, "MSB1009")])
-        self.assertEqual(found[0]["message"], "'Host' does not implement 'IHost.Run()'")
+                         [("meshNet.Api", "CS0535"), ("Down", "NU1605"), (None, "MSB1009")])  # a solution's restore error: the project it names
+        self.assertEqual(found[0]["message"], "'Host' does not implement 'IHost.Run()'")  # printed twice, one error
+        found = self.read("".join(f"/w/A.cs({n},1): error CS0103: The name 'x{n}' does not exist [/w/A.csproj]\n" for n in (1, 2, 3, 1, 2, 3)))
+        self.assertEqual([f["message"] for f in found], ["The name 'x1' does not exist\n(and 2 more like it in this run)"])
+
+    def test_a_compiler_error_a_failed_test_prints_is_the_test_s_message_not_a_build_error(self):
+        found = self.read("  Failed Gen.Tests.RoslynTests.Compiles [8 ms]\n  Error Message:\n   (3,1): error CS0103: no x\n  Standard Output Messages:\n"
+                          " Program.cs(1,1): error CS0246: no y\n/w/B.cs(1,1): error CS0535: real [/w/B.csproj]\n")
+        self.assertEqual([(f.get("test"), f.get("code")) for f in found], [("RoslynTests", None), (None, "CS0535")])
+        self.assertIn("(3,1): error CS0103: no x", found[0]["message"])
+
+    def test_the_failures_output_fits_one_environment_variable(self):
+        many = [{"repo": "Lib", "test": f"T{i}", "message": "\u2192" * 600} for i in range(60)]
+        text = self.train.failures_output(many)
+        self.assertLessEqual(len(text.encode()), self.train.FAILURES_BYTES)
+        self.assertEqual(json.loads(text), many[:len(json.loads(text))])
+        self.assertEqual(len(json.loads(self.train.failures_output([{"repo": "Lib", "code": "x"}] * 60))), 40)
 
     def test_a_reported_command_s_output_reaches_the_log_and_its_failure_names_what_broke(self):
         script = Path(self.tmp.name) / "out.py"

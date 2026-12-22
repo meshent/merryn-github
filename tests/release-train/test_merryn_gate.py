@@ -256,7 +256,12 @@ class Report(unittest.TestCase):
         self.assertEqual(jobs["train"]["outputs"]["failures"], "${{ steps.build.outputs.failures }}")
         build = next(s for s in jobs["train"]["steps"] if s.get("id") == "build")
         self.assertTrue(build["run"].endswith('train.py" build'))
-        env = next(s for s in jobs["merryn-report"]["steps"] if s.get("name") == "Report the run to Merryn")["env"]
+        outcome, details = jobs["merryn-report"]["steps"]
+        # The build job's list never reaches the step that sends the outcome: too large a value would stop that step.
+        self.assertNotIn("needs.train.outputs", json.dumps([outcome, jobs["merryn-report"]["env"]]))
+        self.assertIs(details["continue-on-error"], True)
+        self.assertTrue(details["run"].endswith("merryn_report.py\" failures"))
+        env = details["env"]
         self.assertEqual(env["TRAIN_FAILURES"], "${{ needs.train.outputs.failures }}")
         self.assertEqual(env["TRAIN_SOURCE_RECORD"], "${{ needs.source.outputs.record }}")
 
@@ -278,7 +283,7 @@ class Report(unittest.TestCase):
             with self.subTest(listed=listed, record=record):
                 self.assertEqual(self.failures(listed, record), [])
 
-    def sent(self, statuses=(), **env):
+    def sent(self, statuses=(), argv=("failures",), **env):
         """main() against a fake Merryn: every body it POSTed, answering each with the next of statuses (then 200)."""
         from unittest.mock import patch
         bodies, answers = [], list(statuses)
@@ -299,32 +304,26 @@ class Report(unittest.TestCase):
             with patch.dict(os.environ, {**self.env, "MERRYN_API": f"http://127.0.0.1:{server.server_port}/api/v1",
                                          "MERRYN_TRAIN": "coordinator:train-3", "TRAIN_SOURCE_RECORD": self.RECORD,
                                          "TRAIN_FAILURES": json.dumps([{"repo": "Lib", "test": "SeedTests", "message": "m"}]), **env}), \
-                    contextlib.redirect_stdout(out):
+                    patch.object(self.report.sys, "argv", ["merryn_report.py", *argv]), contextlib.redirect_stdout(out):
                 self.report.main()
         finally:
             server.shutdown()
             server.server_close()
         return bodies, out.getvalue()
 
-    def test_a_failed_run_s_outcome_goes_first_and_its_failures_follow_in_a_repeat(self):
-        bodies, _ = self.sent(TRAIN_CONCLUSION="failure")
-        self.assertEqual([path for path, _ in bodies], ["/api/v1/train-runs/coordinator%3Atrain-3/report"] * 2)
-        first, second = (body for _, body in bodies)
-        self.assertNotIn("failures", first)
-        self.assertEqual(second, {**first, "failures": [{"repo": "Lib", "test": "SeedTests", "message": "m"}]})
+    def test_the_outcome_and_the_failures_are_two_reports_of_the_same_run(self):
+        (path, outcome), = self.sent(argv=(), TRAIN_CONCLUSION="failure")[0]
+        self.assertEqual(path, "/api/v1/train-runs/coordinator%3Atrain-3/report")
+        self.assertNotIn("failures", outcome)
+        (_, second), = self.sent(TRAIN_CONCLUSION="failure")[0]
+        self.assertEqual(second, {**outcome, "failures": [{"repo": "Lib", "test": "SeedTests", "message": "m"}]})
 
-    def test_no_failures_are_sent_for_another_outcome_an_empty_list_or_a_refused_report(self):
-        self.assertEqual(len(self.sent(TRAIN_CONCLUSION="success")[0]), 1)
-        self.assertEqual(len(self.sent(TRAIN_CONCLUSION="failure", TRAIN_FAILURES="")[0]), 1)
-        bodies, out = self.sent(statuses=[403], TRAIN_CONCLUSION="failure")
+    def test_an_empty_list_sends_nothing_and_a_refused_one_is_a_warning(self):
+        self.assertEqual(self.sent(TRAIN_CONCLUSION="failure", TRAIN_FAILURES="")[0], [])
+        bodies, out = self.sent(statuses=[500], TRAIN_CONCLUSION="failure")
         self.assertEqual(len(bodies), 1)
-        self.assertIn("did not take the run's outcome", out)
-
-    def test_refused_failures_leave_the_outcome_and_a_warning(self):
-        bodies, out = self.sent(statuses=[200, 500], TRAIN_CONCLUSION="failure")
-        self.assertEqual(len(bodies), 2)
-        self.assertIn("run recorded as failure", out)
         self.assertIn("did not take the 1 failure(s)", out)
+        self.assertIn("did not take the run's outcome", self.sent(statuses=[403], argv=(), TRAIN_CONCLUSION="failure")[1])
 
 
 if __name__ == "__main__":
