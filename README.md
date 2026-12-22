@@ -225,7 +225,9 @@ passed them with the same:
 
 Only that result is carried. Every run still plans, builds and packs everything itself, a host is still compiled
 against what the run packed, and `release` still takes packages from no build but its own run's. A run records what
-passed even when the train failed, so after a fix only what the fix reaches is tested again.
+passed even when the train failed, so after a fix only what the fix reaches is tested again. Tests that fail drop an
+earlier pass on the same inputs. A dry run with `ref-overrides` may reuse results but records none, since it runs code
+that may never ship.
 
 The record is one file on `refs/train-tests/results` in the calling repository, which must be in the manifest. Only
 `release` writes it, on a dry run too, with a MAC keyed by the repos token. The build job and the frontend gates hold no
@@ -234,7 +236,7 @@ reuses a result the record does not hold for exactly those inputs, or that repor
 starts the record afresh. What a match cannot see is a third-party package on a floating version or a test that
 depends on the date, hence the 72 hours. One trust carries over too: a result is the build job's word, as it always was
 for its own run, so code that falsified a result is believed until the inputs change or the 72 hours pass. The summary
-names the run each reused result came from. Leave the input off to run every test.
+names the run each reused result came from. `retest` runs every test and records the outcome.
 
 **Package ownership.** A package is published only from the repository that owns it: the one GitHub Packages links it
 to. A package the registry has never seen (its first train) or holds unlinked needs the caller's exact declaration in
@@ -257,7 +259,8 @@ then dispatch it with `dry-run: false` once the owner says yes.
 | `runner` | the runner label the train job runs on; default `ubuntu-latest`. The host test suites are CPU-bound (the plan logs the runner's CPU count), so a larger runner shortens the train roughly in proportion to its cores |
 | `control-runner` | the runner label every other job runs on (merryn-gate, source, release, frontend-gates, merryn-report); default `ubuntu-latest`. Source and release hold the tokens, so name only an ephemeral runner: GitHub-hosted, or one that gives each job a fresh container or VM (coordinator:C155) |
 | `dry-run` | build, test and pack only, then upload the local feed; default `true` |
-| `reuse-tests` | do not run a repository's tests again when an earlier run passed them on the same inputs (see "Reused test results" below); default `false` |
+| `reuse-tests` | do not run a repository's tests again when an earlier run passed them on the same inputs (see "Reused test results" above); default `false` |
+| `retest` | with `reuse-tests`, run every test in this run anyway and record the results; default `false` |
 | `override` | run even when the org variable `ACTIONS_BUDGET_STATE` is `hard`. The train runs at `soft`; at `hard` only an override runs |
 | `dotnet-version` | default `10.0.x` |
 | secret `repos-token` | the source job reads every manifest repository with it; on a live train the release job also pushes `main` and `train/*` tags. Never reaches the build job |

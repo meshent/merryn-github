@@ -3101,6 +3101,7 @@ class TestResults(unittest.TestCase):
             (lambda p, m, r: m["repos"][1].update({"test-args": "--filter X"}), ["Mid"]),
             (lambda p, m, r: p["tools"].update(dotnet="11.0.102"), ["Api", "Low", "Mid", "Side"]),
             (lambda p, m, r: p.update(version="0.0.2.9"), []),                                         # a new stamp alone
+            (lambda p, m, r: Path(self.train.__file__).write_text("# another script"), ["Api", "Low", "Mid", "Side"]),
         ]
         for number, (edit, expected) in enumerate(cases):
             with self.subTest(case=number):
@@ -3120,13 +3121,16 @@ class TestResults(unittest.TestCase):
         with patch.dict(os.environ, REPOS_TOKEN="two"):
             self.assertNotEqual(mac, self.train.results_mac(entries))
 
-    def test_a_manifest_package_a_props_or_targets_file_names_is_a_dependency(self):
+    def test_a_manifest_package_any_project_props_or_targets_file_names_is_a_dependency(self):
         dest = Path(self.tmp.name) / "repo"
         (dest / "build").mkdir(parents=True)
         (dest / "build/Tests.targets").write_text(
             '<Project><ItemGroup><PackageReference Include="Low.Lib" /></ItemGroup></Project>')
-        self.assertEqual(self.train.manifest_packages_used(dest, [{"packages": ["Mid.Lib", "xunit"]}],
-                                                           ["Low.Lib", "Mid.Lib", "Side.Lib"]), ["Low.Lib", "Mid.Lib"])
+        (dest / "Down.csproj").write_text(
+            '<Project><ItemGroup><PackageReference Include="xunit;mid.lib" /></ItemGroup></Project>')       # any casing, a list
+        (dest / "Other.csproj").write_text("<Project><ItemGroup><PackageReference Include='Quoted.Lib' /></ItemGroup></Project>")
+        self.assertEqual(self.train.manifest_packages_used(dest, ["Low.Lib", "Mid.Lib", "Quoted.Lib", "Side.Lib", "Mid"]),
+                         ["Low.Lib", "Mid.Lib", "Quoted.Lib"])
 
     def test_the_workflow_reuses_only_when_asked_and_records_only_from_the_release_job(self):
         workflow = yaml.safe_load(WORKFLOW.read_text(encoding="utf-8"))
@@ -3135,8 +3139,13 @@ class TestResults(unittest.TestCase):
         found = [(job, step) for job, body in workflow["jobs"].items() for step in body["steps"]
                  if str(step.get("run", "")).endswith("record-tests")]
         self.assertEqual([job for job, _ in found], ["release"])
-        self.assertIn("inputs.reuse-tests", found[0][1]["if"])
-        self.assertIn("steps.intake.outcome == 'success'", found[0][1]["if"])
+        # On a retest too, so a failure drops the earlier pass; after a failed verify too; never for promote-only.
+        self.assertEqual(found[0][1]["if"], "${{ !cancelled() && inputs.reuse-tests && inputs.promote-only == '' && "
+                                            "steps.intake.outcome == 'success' }}")
+        self.assertEqual(found[0][1]["env"], {"REPOS_TOKEN": "${{ secrets.repos-token }}"})
+        for job in ("source", "train", "release"):
+            self.assertEqual(workflow["jobs"][job]["env"]["TRAIN_REUSE_TESTS"], "${{ inputs.reuse-tests && !inputs.retest }}", job)
+        self.assertEqual(workflow["jobs"]["train"]["env"]["TRAIN_RUNNER"], "${{ inputs.runner }}")
 
 
 @unittest.skipUnless(os.environ.get("TRAIN_DOTNET"), "set TRAIN_DOTNET=1 to run the dotnet end-to-end tests")
@@ -3188,7 +3197,7 @@ class CarriedTests(Fixture):
         self.assertEqual((ran, done.returncode), (["Down", "Host", "Up"], 1), done.stdout)
         first = self.state()["version"]
         _, done = self.go("record-tests")
-        self.assertIn("Recorded passed tests for Host, Up.", done.stdout)
+        self.assertIn("Recorded passed tests for Host, Up; dropped any earlier pass of Down, which failed.", done.stdout)
         self.assertNotIn("c288-token", done.stdout)
         # The fix reaches only Down.
         self.commit_to("Down", "release", {"Tests/T.cs": self.noting("Down")})
@@ -3211,6 +3220,31 @@ class CarriedTests(Fixture):
         promote = self.train("promote")
         self.assertEqual(promote.returncode, 0, promote.stdout)
         self.assertEqual(self.rev("Host", "main"), state["repos"]["Host"]["sha"])
+
+    def test_a_later_failure_drops_the_pass_and_an_override_run_or_a_moved_base_records_nothing(self):
+        # The tests pass only while a file outside every repository exists: the same inputs, another outcome.
+        switch = self.root / "switch"
+        switch.write_text("")
+        self.commit_to("Down", "release", {"Tests/T.cs": self.noting("Down", f'Xunit.Assert.True(System.IO.File.Exists(@"{switch}"));')})
+        self.go("plan", "build", "record-tests")
+        switch.unlink()
+        self.feed_env["TRAIN_REUSE_TESTS"] = "false"                                  # a retest
+        ran, done = self.go("plan", "build", run="102")
+        self.assertEqual((ran, done.returncode), (["Down", "Host", "Up"], 1), done.stdout)
+        plan, state = self.root / "train/plan.json", self.state()
+        base = state["repos"]["Down"]["base"]
+        state["repos"]["Down"]["base"] = "0" * 40
+        plan.write_text(json.dumps(state))
+        self.assertIn("test results were not recorded", self.train("record-tests").stdout)
+        state["repos"]["Down"]["base"] = base
+        plan.write_text(json.dumps(state))
+        self.assertIn("dropped any earlier pass of Down, which failed", self.train("record-tests").stdout)
+        self.feed_env["TRAIN_REUSE_TESTS"] = "true"
+        self.commit_to("Host", "lane", {"note.txt": "x"}, new=True)
+        self.feed_env["TRAIN_REF_OVERRIDES"] = "Host=lane"
+        ran, done = self.go("plan", "build", run="103")
+        self.assertEqual((ran, done.returncode), (["Down", "Host"], 1), done.stdout)   # Up's pass stands, Down's is gone
+        self.assertIn("its test results are not recorded", self.train("record-tests").stdout)
 
     def test_a_change_in_a_dependency_or_the_input_turned_off_runs_the_tests(self):
         _, done = self.go("plan", "build", "record-tests")
@@ -3257,6 +3291,15 @@ class CarriedTests(Fixture):
         self.assertIn("Recorded passed tests for Down, Host, Up.", self.train("record-tests").stdout)
         ran, done = self.go("plan", "build", "verify", run="103")
         self.assertEqual((ran, done.returncode), ([], 0), done.stdout)
+        # Nor can someone without the token stop the source stage with a record no parser takes.
+        forge("fetch", "-q", self.bare("Host"), self.REF)
+        forge("checkout", "-qf", "FETCH_HEAD")
+        (work / "results.json").write_text("[" * 200000)
+        forge("commit", "-qam", "nested")
+        forge("push", "-q", self.bare("Host"), f"HEAD:{self.REF}")
+        source = self.train("source")
+        self.assertEqual(source.returncode, 0, source.stdout)
+        self.assertIn("was not written with this token; it is ignored", source.stdout)
 
 
 @unittest.skipUnless(shutil.which("git-lfs"), "needs git-lfs, as GitHub's ubuntu runner images have")

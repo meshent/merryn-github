@@ -117,6 +117,10 @@ on:
         description: "Do not run a repository's tests again when an earlier run, at most 72 hours old, passed them on the same commit, dependencies, manifest entry, train script and SDKs. Every package is still built and packed by this run. Needs the calling repository to be in the manifest: the record of passed tests is kept there, on refs/train-tests/results (a dry run writes it too)"
         type: boolean
         default: false
+      retest:
+        description: "With reuse-tests: run every repository's tests in this run anyway, and record the results (a failure drops an earlier pass)"
+        type: boolean
+        default: false
       override:
         description: Run even when vars.ACTIONS_BUDGET_STATE is 'hard' (the hotfix reserve)
         type: boolean
@@ -387,7 +391,7 @@ jobs:
       TRAIN_REF_OVERRIDES: ${{ inputs.ref-overrides }}
       TRAIN_SPLIT: ${{ inputs.split }}
       TRAIN_DRY_RUN: ${{ inputs.dry-run }}
-      TRAIN_REUSE_TESTS: ${{ inputs.reuse-tests }}
+      TRAIN_REUSE_TESTS: ${{ inputs.reuse-tests && !inputs.retest }}
     steps:
       - uses: actions/setup-dotnet@v4
         with:
@@ -1920,14 +1924,15 @@ jobs:
                       "dotnet": [run(["dotnet", flag], capture=True) for flag in ("--list-sdks", "--list-runtimes")]}
 
 
-          def manifest_packages_used(dest, projects, ids):
-              """The manifest packages a repository's projects (its tests included) reference, plus any that a .props or .targets
-              file names in quotes: read_csproj does not see a PackageReference made there."""
-              used = {p for project in projects for p in project["packages"]}
+          def manifest_packages_used(dest, ids):
+              """The manifest packages that any .csproj, .props or .targets file of a repository names, in any casing (NuGet ids
+              have none) and in any place, a comment included: naming one too many only runs tests again, missing one would skip
+              tests a change should run."""
+              named = set()
               for path in Path(dest).rglob("*"):
-                  if path.suffix.lower() in (".props", ".targets") and path.is_file():
-                      used.update(re.findall(r'"([^"]+)"', path.read_text(encoding="utf-8", errors="replace")))
-              return sorted(used & set(ids))
+                  if path.suffix.lower() in (".csproj", ".props", ".targets") and path.is_file():
+                      named.update(re.findall(r"[a-z0-9_.-]+", path.read_text(encoding="utf-8", errors="replace").lower()))
+              return sorted(i for i in ids if i.lower() in named)
 
 
           def test_key(plan, manifest, record, name):
@@ -1985,7 +1990,7 @@ jobs:
               try:
                   stored = json.loads(local_git(["show", f"FETCH_HEAD:{RESULTS_FILE}"], cwd=dest, capture=True))
                   entries, valid = stored["entries"], hmac.compare_digest(stored["mac"], results_mac(stored["entries"]))
-              except (TrainError, ValueError, KeyError, TypeError):
+              except (TrainError, ValueError, KeyError, TypeError, RecursionError):  # anyone who can push may have written it
                   entries, valid = [], False
               if not valid:
                   log("::warning::The record of earlier test results was not written with this token; it is ignored.")
@@ -2002,8 +2007,10 @@ jobs:
 
           def cmd_record_tests():
               """Add the repositories whose tests ran and passed in this run's build to the record, whether or not the train as a
-              whole passed: a re-dispatch after a fix then runs only what the fix reaches. What passed is the build's word, as
-              it is for the train itself; the commits are the source stage's. Best effort: without it the next run tests more."""
+              whole passed: a re-dispatch after a fix then runs only what the fix reaches. One whose tests failed loses the pass an
+              earlier run recorded for the same inputs. What passed is the build's word, as it is for the train itself; the
+              commits are the source stage's. A dry run with ref overrides records nothing, since it runs code that may never
+              ship. Best effort: a warning when it cannot."""
               trusted_stage()
               try:
                   record, plan = trusted_record(), json.loads(PLAN.read_text())
@@ -2011,26 +2018,32 @@ jobs:
                   url = results_url(manifest)
                   build, revision = record["build"], record["revision"]
                   known = {e["repo"] for e in manifest["repos"] + manifest["hosts"]}
-                  passed = [n for n in sorted(known & set(plan["repos"])) if plan["repos"][n].get("tests") == "passed"]
+                  passed, failed = ([n for n in sorted(known & set(plan["repos"])) if plan["repos"][n].get("tests") == result]
+                                    for result in ("passed", "failed"))
                   moved = [n for n, repo in plan["repos"].items() if repo["base"] != record["repos"][n]["sha"]]
-                  if not url or not passed:
+                  if not url or not passed + failed:
+                      return
+                  if any(entry["ref"] != record["ref"] for entry in record["repos"].values()):
+                      log("This run took a repository at another ref (ref-overrides), so its test results are not recorded.")
                       return
                   if moved or (plan["build"], plan["revision"]) != (build, revision):
                       raise TrainError("the build's plan is not at the source stage's commits and stamp")
                   new = {test_key(plan, manifest, record, n): n for n in passed}
+                  gone = {*new, *(test_key(plan, manifest, record, n) for n in failed)}
                   with tempfile.TemporaryDirectory() as scratch:
                       entries, parent = read_results(url, scratch)
-                      entries = [e for key, e in usable_results(entries, build, revision).items() if key not in new]
+                      entries = [e for key, e in usable_results(entries, build, revision).items() if key not in gone]
                       entries += [{"key": key, "repo": n, "build": build, "revision": revision,
                                    "run": os.environ.get("GITHUB_RUN_ID", "")} for key, n in new.items()]
                       if parent:
                           local_git(["reset", "--quiet", "--soft", parent], cwd=scratch)
                       (Path(scratch) / RESULTS_FILE).write_text(json.dumps({"entries": entries, "mac": results_mac(entries)}, indent=1))
                       local_git(["add", RESULTS_FILE], cwd=scratch)
-                      train_commit(scratch, ["commit", "-q", "-m", f"[train {plan['version']}] test results"],
+                      train_commit(scratch, ["commit", "-q", "--allow-empty", "-m", f"[train {build}.{revision}] test results"],
                                    f"0.0.{build}.{revision}")
                       git(["push", "--quiet", url, f"HEAD:{RESULTS_REF}"], cwd=scratch)
-                  log(f"Recorded passed tests for {', '.join(passed)}.")
+                  log(f"Recorded passed tests for {', '.join(passed) or 'none'}" +
+                      (f"; dropped any earlier pass of {', '.join(failed)}, which failed." if failed else "."))
               except Exception as error:  # the build's plan is data and may hold anything; the train's outcome does not hang on this
                   log(f"::warning::This run's test results were not recorded, so the next run tests everything it would have "
                       f"reused: {redact(str(error) or type(error).__name__)}")
@@ -2445,7 +2458,7 @@ jobs:
                                            if by_path[path]["packable"]]
 
               for name, repo in [*repos.items(), *hosts.items()]:
-                  repo["uses"] = manifest_packages_used(checkout_dir(SRC, name), repo["projects"], owner)
+                  repo["uses"] = manifest_packages_used(checkout_dir(SRC, name), owner)
               ship, decisions = select_packages(manifest["org"], repos, repo_order, set(owner))
               for name in repo_order:
                   repo = repos[name]
@@ -2693,6 +2706,7 @@ jobs:
                       args.append(f"-p:{SWITCH}=true")
                   args += repo["test-args"].split() if repo["test-args"] else []
                   # test-env: the manifest's acknowledgements for the runner, e.g. a suite's "no emulator here" variable.
+                  repo["tests"] = "failed"  # until they pass
                   run(args, cwd=src, env={**env, **repo.get("test-env", {})})
                   repo["tests"] = "passed"
               else:
@@ -2721,6 +2735,7 @@ jobs:
               elif repo["test"]:
                   args = ["dotnet", "test", repo["solution_file"], "-c", "Release"]
                   args += repo["test-args"].split() if repo["test-args"] else []
+                  repo["tests"] = "failed"  # until they pass
                   run(args, cwd=src, env=test_env)
                   repo["tests"] = "passed"
               else:
@@ -3334,7 +3349,7 @@ jobs:
       TRAIN_REF_OVERRIDES: ${{ inputs.ref-overrides }}
       TRAIN_SPLIT: ${{ inputs.split }}
       TRAIN_DRY_RUN: ${{ inputs.dry-run }}
-      TRAIN_REUSE_TESTS: ${{ inputs.reuse-tests }}
+      TRAIN_REUSE_TESTS: ${{ inputs.reuse-tests && !inputs.retest }}
       TRAIN_PROMOTE: ${{ inputs.promote-only }}
       TRAIN_VERSION: ${{ inputs.version }}
     steps:
@@ -3411,7 +3426,7 @@ jobs:
       TRAIN_REF: ${{ inputs.ref }}
       TRAIN_SPLIT: ${{ inputs.split }}
       TRAIN_DRY_RUN: ${{ inputs.dry-run }}
-      TRAIN_REUSE_TESTS: ${{ inputs.reuse-tests }}
+      TRAIN_REUSE_TESTS: ${{ inputs.reuse-tests && !inputs.retest }}
     steps:
       - uses: actions/checkout@v4
         with:
