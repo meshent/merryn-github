@@ -3129,8 +3129,9 @@ class TestResults(unittest.TestCase):
         (dest / "Down.csproj").write_text(
             '<Project><ItemGroup><PackageReference Include="xunit;mid.lib" /></ItemGroup></Project>')       # any casing, a list
         (dest / "Other.csproj").write_text("<Project><ItemGroup><PackageReference Include='Quoted.Lib' /></ItemGroup></Project>")
-        self.assertEqual(self.train.manifest_packages_used(dest, ["Low.Lib", "Mid.Lib", "Quoted.Lib", "Side.Lib", "Mid"]),
-                         ["Low.Lib", "Mid.Lib", "Quoted.Lib"])
+        self.assertEqual(self.train.manifest_packages_used(dest, [{"packages": ["Read.Lib"]}],
+                                                           ["Low.Lib", "Mid.Lib", "Quoted.Lib", "Read.Lib", "Side.Lib", "Mid"]),
+                         ["Low.Lib", "Mid.Lib", "Quoted.Lib", "Read.Lib"])
 
     def test_the_workflow_reuses_only_when_asked_and_records_only_from_the_release_job(self):
         workflow = yaml.safe_load(WORKFLOW.read_text(encoding="utf-8"))
@@ -3244,7 +3245,9 @@ class CarriedTests(Fixture):
         self.feed_env["TRAIN_REF_OVERRIDES"] = "Host=lane"
         ran, done = self.go("plan", "build", run="103")
         self.assertEqual((ran, done.returncode), (["Down", "Host"], 1), done.stdout)   # Up's pass stands, Down's is gone
-        self.assertIn("its test results are not recorded", self.train("record-tests").stdout)
+        done = self.train("record-tests")
+        self.assertIn("what passed is not recorded", done.stdout)
+        self.assertIn("Recorded passed tests for none; dropped any earlier pass of Down, which failed.", done.stdout)
 
     def test_a_change_in_a_dependency_or_the_input_turned_off_runs_the_tests(self):
         _, done = self.go("plan", "build", "record-tests")

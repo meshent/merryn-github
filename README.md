@@ -223,20 +223,22 @@ passed them with the same:
 - packages in the train, and published versions of the ones that are not;
 - manifest entry, train script, runner label, operating system, .NET SDKs and runtimes.
 
-Only that result is carried. Every run still plans, builds and packs everything itself, a host is still compiled
-against what the run packed, and `release` still takes packages from no build but its own run's. A run records what
-passed even when the train failed, so after a fix only what the fix reaches is tested again. Tests that fail drop an
-earlier pass on the same inputs. A dry run with `ref-overrides` may reuse results but records none, since it runs code
-that may never ship.
+Only that result is carried. Every run still plans, builds and packs everything itself, a host is still compiled against
+what the run packed, and `release` still takes packages from no build but its own run's. A run records what passed even
+when the train failed, so after a fix only what the fix reaches is tested again. Tests that fail drop an earlier pass on
+the same inputs. A dry run with `ref-overrides` may reuse results but records no pass, since it runs code that may never
+ship.
 
 The record is one file on `refs/train-tests/results` in the calling repository, which must be in the manifest. Only
 `release` writes it, on a dry run too, with a MAC keyed by the repos token. The build job and the frontend gates hold no
-token, and a record that does not verify is ignored. `verify` reads the record again and refuses a build that
-reuses a result the record does not hold for exactly those inputs, or that reports no passed tests. A new repos token
-starts the record afresh. What a match cannot see is a third-party package on a floating version or a test that
-depends on the date, hence the 72 hours. One trust carries over too: a result is the build job's word, as it always was
-for its own run, so code that falsified a result is believed until the inputs change or the 72 hours pass. The summary
-names the run each reused result came from. `retest` runs every test and records the outcome.
+token, and a record that does not verify is ignored. `verify` reads the record again and refuses a build that reuses a
+result the record does not hold for exactly those inputs, or that reports no passed tests. A new repos token starts the
+record afresh. The MAC shows who wrote a record, not that it is the latest: someone who can push could put back an
+earlier one, and a run cancelled before `release` ran drops no pass. Both last at most the 72 hours. What a match cannot
+see is a third-party package on a floating version or a test that depends on the date, hence the 72 hours. One trust
+carries over too: a result is the build job's word, as it always was for its own run, so code that falsified a result is
+believed until the inputs change or the 72 hours pass. The summary names the run each reused result came from. `retest`
+runs every test and records the outcome.
 
 **Package ownership.** A package is published only from the repository that owns it: the one GitHub Packages links it
 to. A package the registry has never seen (its first train) or holds unlinked needs the caller's exact declaration in

@@ -1924,11 +1924,11 @@ jobs:
                       "dotnet": [run(["dotnet", flag], capture=True) for flag in ("--list-sdks", "--list-runtimes")]}
 
 
-          def manifest_packages_used(dest, ids):
+          def manifest_packages_used(dest, projects, ids):
               """The manifest packages that any .csproj, .props or .targets file of a repository names, in any casing (NuGet ids
               have none) and in any place, a comment included: naming one too many only runs tests again, missing one would skip
               tests a change should run."""
-              named = set()
+              named = {p.lower() for project in projects for p in project["packages"]}  # read as XML, whatever the encoding
               for path in Path(dest).rglob("*"):
                   if path.suffix.lower() in (".csproj", ".props", ".targets") and path.is_file():
                       named.update(re.findall(r"[a-z0-9_.-]+", path.read_text(encoding="utf-8", errors="replace").lower()))
@@ -2009,8 +2009,8 @@ jobs:
               """Add the repositories whose tests ran and passed in this run's build to the record, whether or not the train as a
               whole passed: a re-dispatch after a fix then runs only what the fix reaches. One whose tests failed loses the pass an
               earlier run recorded for the same inputs. What passed is the build's word, as it is for the train itself; the
-              commits are the source stage's. A dry run with ref overrides records nothing, since it runs code that may never
-              ship. Best effort: a warning when it cannot."""
+              commits are the source stage's. A dry run with ref overrides runs code that may never ship, so it records no
+              pass. Best effort: a warning when it cannot."""
               trusted_stage()
               try:
                   record, plan = trusted_record(), json.loads(PLAN.read_text())
@@ -2021,10 +2021,10 @@ jobs:
                   passed, failed = ([n for n in sorted(known & set(plan["repos"])) if plan["repos"][n].get("tests") == result]
                                     for result in ("passed", "failed"))
                   moved = [n for n, repo in plan["repos"].items() if repo["base"] != record["repos"][n]["sha"]]
+                  if passed and any(entry["ref"] != record["ref"] for entry in record["repos"].values()):
+                      log("This run took a repository at another ref (ref-overrides), so what passed is not recorded.")
+                      passed = []
                   if not url or not passed + failed:
-                      return
-                  if any(entry["ref"] != record["ref"] for entry in record["repos"].values()):
-                      log("This run took a repository at another ref (ref-overrides), so its test results are not recorded.")
                       return
                   if moved or (plan["build"], plan["revision"]) != (build, revision):
                       raise TrainError("the build's plan is not at the source stage's commits and stamp")
@@ -2458,7 +2458,7 @@ jobs:
                                            if by_path[path]["packable"]]
 
               for name, repo in [*repos.items(), *hosts.items()]:
-                  repo["uses"] = manifest_packages_used(checkout_dir(SRC, name), owner)
+                  repo["uses"] = manifest_packages_used(checkout_dir(SRC, name), repo["projects"], owner)
               ship, decisions = select_packages(manifest["org"], repos, repo_order, set(owner))
               for name in repo_order:
                   repo = repos[name]
