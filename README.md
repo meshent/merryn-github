@@ -211,7 +211,30 @@ anywhere. It is now:
   `publish` pushes only what it staged, from an empty folder; `promote` and `promote-only` push only from its own
   repositories. Every token-carrying git command runs with no system or global config, from a repository whose
   `.git/config` holds nothing but what `git init` wrote (`check_clean_git`), to exactly one approved URL. A trusted job
-  refuses to run any `dotnet` command but `dotnet nuget push`. A dry run verifies too and pushes nothing.
+  refuses to run any `dotnet` command but `dotnet nuget push`. A dry run verifies too and pushes nothing (but the
+  record of passed tests, with `reuse-tests`).
+
+**Reused test results** (`reuse-tests`, coordinator:C288). Tests are nearly all of a train's time (61 of the build
+job's 67 minutes in a meshNet dry run), and a re-dispatch after a fix, or the live run after a green dry run, meets
+mostly the same sources. With the input on, a repository's tests are not run again when a run at most 72 hours old
+passed them with the same:
+- commit, `main` and latest `train/*` tag, for the repository and every manifest repository it depends on, directly or
+  not;
+- packages in the train, and published versions of the ones that are not;
+- manifest entry, train script, runner label, operating system, .NET SDKs and runtimes.
+
+Only that result is carried. Every run still plans, builds and packs everything itself, a host is still compiled
+against what the run packed, and `release` still takes packages from no build but its own run's. A run records what
+passed even when the train failed, so after a fix only what the fix reaches is tested again.
+
+The record is one file on `refs/train-tests/results` in the calling repository, which must be in the manifest. Only
+`release` writes it, on a dry run too, with a MAC keyed by the repos token. The build job and the frontend gates hold no
+token, and a record that does not verify is ignored. `verify` reads the record again and refuses a build that
+reuses a result the record does not hold for exactly those inputs, or that reports no passed tests. A new repos token
+starts the record afresh. What a match cannot see is a third-party package on a floating version or a test that
+depends on the date, hence the 72 hours. One trust carries over too: a result is the build job's word, as it always was
+for its own run, so code that falsified a result is believed until the inputs change or the 72 hours pass. The summary
+names the run each reused result came from. Leave the input off to run every test.
 
 **Package ownership.** A package is published only from the repository that owns it: the one GitHub Packages links it
 to. A package the registry has never seen (its first train) or holds unlinked needs the caller's exact declaration in
@@ -234,6 +257,7 @@ then dispatch it with `dry-run: false` once the owner says yes.
 | `runner` | the runner label the train job runs on; default `ubuntu-latest`. The host test suites are CPU-bound (the plan logs the runner's CPU count), so a larger runner shortens the train roughly in proportion to its cores |
 | `control-runner` | the runner label every other job runs on (merryn-gate, source, release, frontend-gates, merryn-report); default `ubuntu-latest`. Source and release hold the tokens, so name only an ephemeral runner: GitHub-hosted, or one that gives each job a fresh container or VM (coordinator:C155) |
 | `dry-run` | build, test and pack only, then upload the local feed; default `true` |
+| `reuse-tests` | do not run a repository's tests again when an earlier run passed them on the same inputs (see "Reused test results" below); default `false` |
 | `override` | run even when the org variable `ACTIONS_BUDGET_STATE` is `hard`. The train runs at `soft`; at `hard` only an override runs |
 | `dotnet-version` | default `10.0.x` |
 | secret `repos-token` | the source job reads every manifest repository with it; on a live train the release job also pushes `main` and `train/*` tags. Never reaches the build job |

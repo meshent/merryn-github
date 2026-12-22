@@ -2641,7 +2641,8 @@ class Boundary(unittest.TestCase):
             return [st["run"].split("train.py\" ", 1)[1].strip() for st in steps(job) if "train.py\" " in str(st.get("run", ""))]
         self.assertEqual(commands("source"), ["split", "source", "seal-handoff"])
         self.assertEqual(commands("train"), ["unseal-handoff", "plan", "build", "discover", "summary", "seal-build"])
-        self.assertEqual(commands("release"), ["intake", "verify", "publish", "promote", "promote-only", "record"])
+        self.assertEqual(commands("release"), ["intake", "verify", "publish", "promote", "promote-only", "record-tests",
+                                               "record"])
         for job in ("source", "release"):
             text = json.dumps(steps(job))
             for verb in ("dotnet build", "dotnet test", "dotnet pack", "dotnet msbuild", "dotnet restore", "npm "):
@@ -3060,6 +3061,202 @@ class StageBoundary(Fixture):
         up, down = (feed / f"{i}.{state['version']}.nupkg" for i in ("Up.Lib", "Down.Lib"))
         up.write_bytes(down.read_bytes())                                  # Up.Lib's file now holds Down.Lib
         self.refused(lambda s: None, "its nuspec says Down.Lib")
+
+
+class TestResults(unittest.TestCase):
+    """coordinator:C288, what a carried test result is matched on, and who can write one. No dotnet, no network."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.train, _ = load_train(self.tmp.name)
+        self.manifest = {"repos": [{"repo": n, "test-args": ""} for n in ("Low", "Mid", "Side")], "hosts": [{"repo": "Api"}]}
+        self.record = {"repos": {n: {"sha": n + "1", "main": n + "0", "tag": {"tag": "train/0.0.1"}}
+                                 for n in ("Low", "Mid", "Side", "Api")}}
+        self.plan = {"owners": {"Low.Lib": "Low", "Mid.Lib": "Mid", "Side.Lib": "Side"}, "tools": {"dotnet": "11.0.101"},
+                     "ship": {"Low.Lib": "changed"}, "published": {"Mid.Lib": "0.0.1.1", "Side.Lib": "0.0.1.1"},
+                     "version": "0.0.2.1",
+                     "repos": {"Low": {"uses": []}, "Mid": {"uses": ["Low.Lib"]}, "Side": {"uses": []},
+                               "Api": {"uses": ["Mid.Lib"]}}}
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def changed(self, edit):
+        """The repositories whose key an edit of (plan, manifest, record) changes; the edit is made on copies."""
+        def keys(plan, manifest, record):
+            return {n: self.train.test_key(plan, manifest, record, n) for n in record["repos"]}
+        state = json.loads(json.dumps([self.plan, self.manifest, self.record]))
+        before = keys(*state)
+        edit(*state)
+        after = keys(*state)
+        return sorted(n for n in before if before[n] != after[n])
+
+    def test_a_key_moves_with_everything_the_repository_s_tests_can_see_and_with_nothing_else(self):
+        cases = [
+            (lambda p, m, r: r["repos"]["Low"].update(sha="Low2"), ["Api", "Low", "Mid"]),            # Api through Mid
+            (lambda p, m, r: r["repos"]["Side"].update(main="Side1"), ["Side"]),
+            (lambda p, m, r: r["repos"]["Mid"].update(tag=None), ["Api", "Mid"]),
+            (lambda p, m, r: p["ship"].update({"Side.Lib": "changed"}), ["Side"]),
+            (lambda p, m, r: p["published"].update({"Mid.Lib": "0.0.1.2"}), ["Api", "Mid"]),
+            (lambda p, m, r: m["repos"][1].update({"test-args": "--filter X"}), ["Mid"]),
+            (lambda p, m, r: p["tools"].update(dotnet="11.0.102"), ["Api", "Low", "Mid", "Side"]),
+            (lambda p, m, r: p.update(version="0.0.2.9"), []),                                         # a new stamp alone
+        ]
+        for number, (edit, expected) in enumerate(cases):
+            with self.subTest(case=number):
+                self.assertEqual(self.changed(edit), expected)
+
+    def test_a_result_is_used_for_72_hours_and_never_from_a_later_stamp(self):
+        entries = [{"key": k, "build": b, "revision": r} for k, b, r in
+                   (("now", 100, 500), ("limit", 97, 500), ("old", 97, 499), ("later", 100, 501))]
+        self.assertEqual(sorted(self.train.usable_results(entries, 100, 500)), ["limit", "now"])
+
+    def test_the_mac_is_the_token_s_and_covers_the_entries(self):
+        from unittest.mock import patch
+        entries = [{"key": "a", "repo": "Low"}]
+        with patch.dict(os.environ, REPOS_TOKEN="one"):
+            mac = self.train.results_mac(entries)
+            self.assertNotEqual(mac, self.train.results_mac([{"key": "b", "repo": "Low"}]))
+        with patch.dict(os.environ, REPOS_TOKEN="two"):
+            self.assertNotEqual(mac, self.train.results_mac(entries))
+
+    def test_a_manifest_package_a_props_or_targets_file_names_is_a_dependency(self):
+        dest = Path(self.tmp.name) / "repo"
+        (dest / "build").mkdir(parents=True)
+        (dest / "build/Tests.targets").write_text(
+            '<Project><ItemGroup><PackageReference Include="Low.Lib" /></ItemGroup></Project>')
+        self.assertEqual(self.train.manifest_packages_used(dest, [{"packages": ["Mid.Lib", "xunit"]}],
+                                                           ["Low.Lib", "Mid.Lib", "Side.Lib"]), ["Low.Lib", "Mid.Lib"])
+
+    def test_the_workflow_reuses_only_when_asked_and_records_only_from_the_release_job(self):
+        workflow = yaml.safe_load(WORKFLOW.read_text(encoding="utf-8"))
+        on = workflow.get("on", workflow.get(True))
+        self.assertIs(on["workflow_call"]["inputs"]["reuse-tests"]["default"], False)
+        found = [(job, step) for job, body in workflow["jobs"].items() for step in body["steps"]
+                 if str(step.get("run", "")).endswith("record-tests")]
+        self.assertEqual([job for job, _ in found], ["release"])
+        self.assertIn("inputs.reuse-tests", found[0][1]["if"])
+        self.assertIn("steps.intake.outcome == 'success'", found[0][1]["if"])
+
+
+@unittest.skipUnless(os.environ.get("TRAIN_DOTNET"), "set TRAIN_DOTNET=1 to run the dotnet end-to-end tests")
+class CarriedTests(Fixture):
+    """coordinator:C288 end to end: Up, Down (needs Up), and a host that needs Up, whose tests each note that they ran."""
+
+    REF = "refs/train-tests/results"
+
+    def setUp(self):
+        super().setUp()
+        self.ran = self.root / "ran.txt"
+        for name, refs in (("Up", []), ("Down", ["Up.Lib"])):
+            tests = TEST_CSPROJ.format(refs=f'<ProjectReference Include="../{name}.Lib/{name}.Lib.csproj" />')
+            self.repo(name, {f"{name}.Lib/{name}.Lib.csproj": csproj(refs),
+                             f"{name}.Lib/Class.cs": f"namespace {name}; public class A {{}}",
+                             f"Tests/{name}.Tests.csproj": tests, "Tests/T.cs": self.test_file(name),
+                             f"{name}.slnx": f'<Solution><Project Path="{name}.Lib/{name}.Lib.csproj" />'
+                                             f'<Project Path="Tests/{name}.Tests.csproj" /></Solution>'})
+        EndToEnd.host_repo(self, "Host", [("Up.Lib", "0.0.1.1")], test_body=self.note("Host"))
+        self.release_branches("Up", "Down", "Host")
+        self.manifest(["Up", "Down"], [{"repo": "Host", "solution": "Host.Tests.slnx"}])
+        self.feed_env.update(TRAIN_REF="release", TRAIN_REUSE_TESTS="true", TRAIN_RUNNER="r", REPOS_TOKEN="c288-token",
+                             GITHUB_REPOSITORY="o/Host", GITHUB_RUN_ID="101")
+
+    def note(self, name):
+        return f'System.IO.File.AppendAllText(@"{self.ran}", "{name} ");'
+
+    def test_file(self, name, then=""):
+        return f"namespace T; public class P {{ [Xunit.Fact] public void F() {{ {self.note(name)} {then} }} }}"
+
+    def go(self, *commands, run=None):
+        """The commands of one run, up to the first that fails: (the repositories whose tests ran, the last command)."""
+        self.ran.write_text("")
+        if run:
+            self.feed_env["GITHUB_RUN_ID"] = run
+            time.sleep(2.1)                                        # a stamp of its own
+        for command in commands:
+            done = self.train(command)
+            if done.returncode:
+                break
+        return sorted(self.ran.read_text().split()), done
+
+    def state(self):
+        return json.loads((self.root / "train/plan.json").read_text())
+
+    def test_a_fix_reruns_only_what_it_reaches_and_the_live_run_ships_its_own_packages(self):
+        self.commit_to("Down", "release", {"Tests/T.cs": self.test_file("Down", "Xunit.Assert.True(false);")})
+        ran, done = self.go("plan", "build")
+        self.assertEqual((ran, done.returncode), (["Down", "Host", "Up"], 1), done.stdout)
+        first = self.state()["version"]
+        _, done = self.go("record-tests")
+        self.assertIn("Recorded passed tests for Host, Up.", done.stdout)
+        self.assertNotIn("c288-token", done.stdout)
+        # The fix reaches only Down.
+        self.commit_to("Down", "release", {"Tests/T.cs": self.test_file("Down")})
+        ran, done = self.go("plan", "build", "verify", "record-tests", run="102")
+        self.assertEqual((ran, done.returncode), (["Down"], 0), done.stdout)
+        self.assertIn("Recorded passed tests for Down.", done.stdout)
+        # The live run tests nothing again, and still builds, packs and promotes at its own version.
+        self.live()
+        ran, done = self.go("plan", "build", "verify", run="103")
+        self.assertEqual((ran, done.returncode), ([], 0), done.stdout)
+        state = self.state()
+        self.assertEqual({n: state["repos"][n]["tests_from"]["run"] for n in ("Up", "Down", "Host")},
+                         {"Up": "101", "Down": "102", "Host": "101"})
+        self.assertNotEqual(state["version"], first)
+        self.assertEqual(sorted(p.name for p in (self.root / "train/release/feed").iterdir()),
+                         [f"Down.Lib.{state['version']}.nupkg", f"Up.Lib.{state['version']}.nupkg"])
+        self.assertTrue(list((self.root / "train/src/Host/Host/Host.App/bin").rglob("Host.App.dll")))   # still compiled
+        text = self.module.summary_text(state, False)
+        self.assertIn("Tests: 0 repositories ran theirs in this run (none). 3 did not run them again", text)
+        promote = self.train("promote")
+        self.assertEqual(promote.returncode, 0, promote.stdout)
+        self.assertEqual(self.rev("Host", "main"), state["repos"]["Host"]["sha"])
+
+    def test_a_change_in_a_dependency_or_the_input_turned_off_runs_the_tests(self):
+        _, done = self.go("plan", "build", "record-tests")
+        self.assertIn("Recorded passed tests for Down, Host, Up.", done.stdout)
+        self.commit_to("Up", "release", {"Up.Lib/Class.cs": "namespace Up; public class A { public int B; }"})
+        ran, done = self.go("plan", "build", run="102")
+        self.assertEqual((ran, done.returncode), (["Down", "Host", "Up"], 0), done.stdout)
+        self.train("record-tests")
+        self.feed_env["TRAIN_REUSE_TESTS"] = "false"
+        ran, done = self.go("plan", "build", run="103")
+        self.assertEqual((ran, done.returncode), (["Down", "Host", "Up"], 0), done.stdout)
+
+    def test_a_record_written_without_the_token_is_ignored_and_a_claim_that_is_not_on_record_is_refused(self):
+        self.go("plan", "build", "record-tests")
+        # Someone who can push, but does not hold the token, rewrites the record.
+        work = self.root / "forged"
+
+        def forge(*args):
+            subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@t", *args], cwd=work, check=True)
+        work.mkdir()
+        forge("init", "-q")
+        forge("fetch", "-q", self.bare("Host"), self.REF)
+        forge("checkout", "-q", "FETCH_HEAD")
+        stored = json.loads((work / "results.json").read_text())
+        self.assertEqual(sorted(e["repo"] for e in stored["entries"]), ["Down", "Host", "Up"])
+        stored["entries"][0]["run"] = "999"
+        (work / "results.json").write_text(json.dumps(stored))
+        forge("commit", "-qam", "forged")
+        forge("push", "-q", self.bare("Host"), f"HEAD:{self.REF}")
+        ran, done = self.go("plan", "build", run="102")
+        self.assertEqual((ran, done.returncode), (["Down", "Host", "Up"], 0), done.stdout)
+        # A build that claims a reused result, or reports none, is caught by the release stage.
+        plan, state = self.root / "train/plan.json", self.state()
+        for claim, expected in (("reused", "Up: the build reuses a test result that is not on record for these inputs"),
+                                (None, "Up: the build reports no passed tests")):
+            state["repos"]["Up"]["tests"] = claim
+            plan.write_text(json.dumps(state))
+            done = self.train("verify")
+            self.assertNotEqual(done.returncode, 0, done.stdout)
+            self.assertIn(expected, done.stdout)
+        # The next record replaces the forged one, on top of it (a plain push, never forced).
+        state["repos"]["Up"]["tests"] = "passed"
+        plan.write_text(json.dumps(state))
+        self.assertIn("Recorded passed tests for Down, Host, Up.", self.train("record-tests").stdout)
+        ran, done = self.go("plan", "build", "verify", run="103")
+        self.assertEqual((ran, done.returncode), ([], 0), done.stdout)
 
 
 @unittest.skipUnless(shutil.which("git-lfs"), "needs git-lfs, as GitHub's ubuntu runner images have")
