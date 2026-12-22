@@ -3152,7 +3152,7 @@ class CarriedTests(Fixture):
             tests = TEST_CSPROJ.format(refs=f'<ProjectReference Include="../{name}.Lib/{name}.Lib.csproj" />')
             self.repo(name, {f"{name}.Lib/{name}.Lib.csproj": csproj(refs),
                              f"{name}.Lib/Class.cs": f"namespace {name}; public class A {{}}",
-                             f"Tests/{name}.Tests.csproj": tests, "Tests/T.cs": self.test_file(name),
+                             f"Tests/{name}.Tests.csproj": tests, "Tests/T.cs": self.noting(name),
                              f"{name}.slnx": f'<Solution><Project Path="{name}.Lib/{name}.Lib.csproj" />'
                                              f'<Project Path="Tests/{name}.Tests.csproj" /></Solution>'})
         EndToEnd.host_repo(self, "Host", [("Up.Lib", "0.0.1.1")], test_body=self.note("Host"))
@@ -3164,7 +3164,7 @@ class CarriedTests(Fixture):
     def note(self, name):
         return f'System.IO.File.AppendAllText(@"{self.ran}", "{name} ");'
 
-    def test_file(self, name, then=""):
+    def noting(self, name, then=""):
         return f"namespace T; public class P {{ [Xunit.Fact] public void F() {{ {self.note(name)} {then} }} }}"
 
     def go(self, *commands, run=None):
@@ -3183,7 +3183,7 @@ class CarriedTests(Fixture):
         return json.loads((self.root / "train/plan.json").read_text())
 
     def test_a_fix_reruns_only_what_it_reaches_and_the_live_run_ships_its_own_packages(self):
-        self.commit_to("Down", "release", {"Tests/T.cs": self.test_file("Down", "Xunit.Assert.True(false);")})
+        self.commit_to("Down", "release", {"Tests/T.cs": self.noting("Down", "Xunit.Assert.True(false);")})
         ran, done = self.go("plan", "build")
         self.assertEqual((ran, done.returncode), (["Down", "Host", "Up"], 1), done.stdout)
         first = self.state()["version"]
@@ -3191,7 +3191,7 @@ class CarriedTests(Fixture):
         self.assertIn("Recorded passed tests for Host, Up.", done.stdout)
         self.assertNotIn("c288-token", done.stdout)
         # The fix reaches only Down.
-        self.commit_to("Down", "release", {"Tests/T.cs": self.test_file("Down")})
+        self.commit_to("Down", "release", {"Tests/T.cs": self.noting("Down")})
         ran, done = self.go("plan", "build", "verify", "record-tests", run="102")
         self.assertEqual((ran, done.returncode), (["Down"], 0), done.stdout)
         self.assertIn("Recorded passed tests for Down.", done.stdout)
