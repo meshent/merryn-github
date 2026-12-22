@@ -563,6 +563,7 @@ jobs:
           FAILURES_PER_REPO, FAILURES_IN_ALL, FAILURE_TEXT = 10, 40, 600
           # The report job takes the list as one environment variable, which Linux caps at 128 KiB.
           FAILURES_BYTES = 60_000
+          LINE_TEXT = 4_000
 
 
           def failure_text(text):
@@ -586,13 +587,14 @@ jobs:
               @staticmethod
               def _project(error):
                   named = [(error[g] or "").split("::", 1)[0].strip() for g in ("project", "file")]
-                  # A restore error of a solution names the solution last and the project first.
-                  path = named[1] if re.search(r"\.slnx?$", named[0]) and re.search(r"\.\w+proj$", named[1]) else named[0]
+                  # A restore error names the project first, and last the solution, nothing, or a note in brackets.
+                  path = next((n for n in named if re.search(r"\.\w+proj$", n)), named[0] if re.search(r"\.slnx?$", named[0]) else "")
                   return re.sub(r"\.\w+proj$", "", re.split(r"[\\/]", path)[-1])
 
               def feed(self, line):
                   with self.lock:
-                      self._feed(ANSI.sub("", line.rstrip("\r\n")))
+                      # A longer line is data a test printed, not a result or an error, and slow to match.
+                      self._feed(ANSI.sub("", line[:LINE_TEXT].rstrip("\r\n")))
 
               def _feed(self, line):
                   test = FAILED_TEST.fullmatch(line)
@@ -600,7 +602,7 @@ jobs:
                       self.testing = True
                       name = test["name"]
                       parts = name.split("(", 1)[0].split(".")
-                      named = len(parts) > 1 and TEST_CLASS.fullmatch(parts[-2])
+                      named = len(parts) > 1 and not re.search(r"\s", name.split("(", 1)[0]) and TEST_CLASS.fullmatch(parts[-2])
                       # A custom display name holds no class: such tests share one failure per repository.
                       failure = {"test": parts[-2]} if named else {"code": "test-failed"}
                       self.message = self._add(tuple(failure.items()), {**failure, "message": name}, name)

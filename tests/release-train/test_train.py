@@ -229,6 +229,15 @@ Failed!  - Failed:     4, Passed:  9391, Skipped:     0, Total:  9395, Duration:
         found = self.read("".join(f"/w/A.cs({n},1): error CS0103: The name 'x{n}' does not exist [/w/A.csproj]\n" for n in (1, 2, 3, 1, 2, 3)))
         self.assertEqual([f["message"] for f in found], ["The name 'x1' does not exist\n(and 2 more like it in this run)"])
 
+    def test_a_single_project_s_restore_error_names_that_project(self):
+        found = self.read("/w/R.csproj : error NU1102: Unable to find package X with version (>= 9)\n"
+                          "/w/R.csproj : error NU1102:   - Found 85 version(s) in nuget.org [ Nearest version: 2.9.3 ]\n")
+        self.assertEqual([(f.get("project"), f["code"]) for f in found], [("R", "NU1102")])
+
+    def test_a_display_name_with_a_dot_is_not_a_class_and_a_huge_line_costs_nothing(self):
+        found = self.read("  Failed appsettings.json is valid [1 ms]\n" + "x: error CS1: " + " " * 1_000_000 + "y\n")
+        self.assertEqual([(f.get("test"), f.get("code")) for f in found], [(None, "test-failed")])
+
     def test_a_compiler_error_a_failed_test_prints_is_the_test_s_message_not_a_build_error(self):
         found = self.read("  Failed Gen.Tests.RoslynTests.Compiles [8 ms]\n  Error Message:\n   (3,1): error CS0103: no x\n  Standard Output Messages:\n"
                           " Program.cs(1,1): error CS0246: no y\n/w/B.cs(1,1): error CS0535: real [/w/B.csproj]\n")
