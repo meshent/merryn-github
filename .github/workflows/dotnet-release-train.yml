@@ -371,6 +371,7 @@ jobs:
       version: ${{ steps.plan.outputs.version }}
       selected: ${{ steps.plan.outputs.selected }}
       build-digest: ${{ steps.seal.outputs.digest }}
+      failures: ${{ steps.build.outputs.failures }}
     env:
       TRAIN_WORK: ${{ github.workspace }}/_train
       TRAIN_HANDOFF: ${{ github.workspace }}/_handoff
@@ -445,6 +446,7 @@ jobs:
           import subprocess
           import sys
           import tempfile
+          import threading
           import urllib.error
           import urllib.request
           import xml.etree.ElementTree as ET
@@ -490,7 +492,11 @@ jobs:
 
 
           class TrainError(Exception):
-              pass
+              """failures: what a build or test command's output named, for the report to Merryn (empty when it named nothing)."""
+
+              def __init__(self, message, failures=()):
+                  super().__init__(message)
+                  self.failures = list(failures)
 
 
           def log(message):
@@ -523,11 +529,17 @@ jobs:
               TRUSTED = True
 
 
-          def run(args, cwd=None, capture=False, env=None):
+          def announce(args):
+              """Log the command, redacted, and return it as shown; refused where a trusted stage must not run it."""
               shown = redact(" ".join(str(a) for a in args))
               if TRUSTED and args and str(args[0]) == "dotnet" and [str(a) for a in args[1:3]] != ["nuget", "push"]:
                   raise TrainError(f"a trusted stage runs no repository code, refused: {shown}")
               log(f"$ {shown}")
+              return shown
+
+
+          def run(args, cwd=None, capture=False, env=None):
+              shown = announce(args)
               result = subprocess.run([str(a) for a in args], cwd=cwd, text=True, env=env,
                                       stdout=subprocess.PIPE if capture else None,
                                       stderr=subprocess.STDOUT if capture else None)
@@ -536,6 +548,100 @@ jobs:
                       log(redact(result.stdout))
                   raise TrainError(f"command failed ({result.returncode}): {shown}")
               return result.stdout if capture else ""
+
+
+          # --- What failed, for Merryn ----------------------------------------------------------------------------------------
+          # A failed build reports each failing test class and each compiler or restore error per project, so Merryn files one
+          # blocker ticket for each. They are read from the commands' own output, so no repository's test arguments change.
+
+          # "  Failed Ns.Class.Method(x: 1) [8 ms]", also "[< 1 ms]" and "[1 m 2 s]".
+          FAILED_TEST = re.compile(r"\s+Failed (?P<name>\S.*?) \[[^\[\]]*\d (?:ms|s|m|h)\]\s*")
+          # "/x/A.cs(3,1): error CS0535: text [/x/A.csproj::TargetFramework=net10.0]", with or without the file and the project.
+          BUILD_ERROR = re.compile(r"(?:.*?:\s*)?\berror (?P<code>[A-Za-z]{2,12}\d{1,6})\s*:\s*(?P<text>.*?)(?:\s+\[(?P<project>[^\[\]]+)\])?\s*")
+          TEST_CLASS = re.compile(r"[A-Za-z_][A-Za-z0-9_+`]*")
+          ANSI = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
+          FAILURES_PER_REPO, FAILURES_IN_ALL, FAILURE_TEXT = 10, 40, 600
+
+
+          def failure_text(text):
+              """One failure's message: redacted, no control character or code fence, bounded."""
+              text = redact(text).replace("```", "'" * 3)
+              return "".join(c for c in text if c == "\n" or c.isprintable()).strip()[:FAILURE_TEXT]
+
+
+          class FailureReader:
+              """The failures a dotnet command's output names, first seen first, one per test class or project and error code."""
+
+              def __init__(self):
+                  self.found, self.message = {}, None
+
+              def _add(self, key, failure):
+                  known = self.found.setdefault(key, {**failure, "more": 0, "lines": []})
+                  if known["message"] != failure["message"]:
+                      known["more"] += 1
+                      return None
+                  return known["lines"]
+
+              def feed(self, line):
+                  line = ANSI.sub("", line.rstrip("\r\n"))
+                  test = FAILED_TEST.fullmatch(line)
+                  if test:
+                      name = test["name"]
+                      parts = name.split("(", 1)[0].split(".")
+                      named = len(parts) > 1 and TEST_CLASS.fullmatch(parts[-2])
+                      # A custom display name holds no class: such tests share one failure per repository.
+                      failure = {"test": parts[-2]} if named else {"code": "test-failed"}
+                      self.message = self._add(tuple(failure.items()), {**failure, "message": name})
+                      return
+                  error = BUILD_ERROR.fullmatch(line)
+                  if error:
+                      self.message = None
+                      project = re.sub(r"\.\w+proj$", "", re.split(r"[\\/]", (error["project"] or "").split("::", 1)[0])[-1])
+                      self._add((project, error["code"]), {**({"project": project} if project else {}), "code": error["code"],
+                                                           "message": error["text"]})
+                  elif line.strip() in ("Stack Trace:", "Standard Output Messages:"):
+                      self.message = None
+                  elif self.message is not None and line.strip() not in ("", "Error Message:") and len(self.message) < 8:
+                      self.message.append(line.strip())
+
+              def failures(self):
+                  out = []
+                  for f in self.found.values():
+                      text = "\n".join([f.pop("message"), *f.pop("lines")])
+                      more = f.pop("more")
+                      note = f"\n(and {more} more like it in this run)" if more else ""
+                      out.append({**f, "message": failure_text(text)[:FAILURE_TEXT - len(note)] + note})
+                  return out
+
+
+          def run_reported(args, cwd=None, env=None):
+              """run() for a build or test command: its output goes to the log as it comes, and a failure carries what it named."""
+              shown, reader = announce(args), FailureReader()
+              process = subprocess.Popen([str(a) for a in args], cwd=cwd, env=env, text=True, encoding="utf-8", errors="replace",
+                                         stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+
+              def copy():
+                  for line in process.stdout:
+                      sys.stdout.write(line)
+                      sys.stdout.flush()
+                      reader.feed(line)
+
+              # A build server the command leaves running can hold the pipe open, so the command's exit ends the wait, not the
+              # pipe's end.
+              copier = threading.Thread(target=copy, daemon=True)
+              copier.start()
+              code = process.wait()
+              copier.join(timeout=15)
+              if code != 0:
+                  raise TrainError(f"command failed ({code}): {shown}", reader.failures())
+
+
+          def repo_failures(name, error):
+              """A failed repository's entries in the report: what its command named, else the error itself."""
+              named = error.failures or [{"code": "build-failed", "message": failure_text(str(error))}]
+              if len(named) > FAILURES_PER_REPO:
+                  log(f"{name}: {len(named)} different failures; the first {FAILURES_PER_REPO} are reported to Merryn")
+              return [{"repo": name, **f} for f in named[:FAILURES_PER_REPO]]
 
 
           # Git LFS stays off for every git command the train runs (coordinator:C149). GitHub's ubuntu images install git-lfs
@@ -2404,7 +2510,7 @@ jobs:
               # it. `failed` maps a name to what failed; `blocked` maps a name to the failed or blocked repositories it needs.
               # The step still fails when either is non-empty, so nothing is published.
               owner = {project["id"]: name for name in plan["repo_order"] for project in plan["repos"][name]["projects"]}
-              failed, blocked = {}, {}
+              failed, blocked, failures = {}, {}, []
               # Hosts come last: they consume packages and produce none, so every package they could restore from this train
               # is in the local feed by then. Their exact pins resolve exactly as a package's do (the train version for an
               # in-train package, else newest(published, carry)), they are built and tested, never packed, and a failure here
@@ -2425,12 +2531,15 @@ jobs:
                   except TrainError as error:
                       log("::endgroup::")
                       failed[name] = str(error)
+                      failures += repo_failures(name, error)
                       log(f"::error::{name}: {redact(str(error))}")
               # publish reads this list, so it stays empty unless every repository and host passed.
               plan["packages"] = [] if failed else packages
               plan["failed"], plan["blocked"] = failed, blocked
               PLAN.write_text(json.dumps(plan, indent=2))
               if failed:
+                  # Data for the merryn-report job, which checks it again: this job ran the repositories' code.
+                  output("failures", json.dumps(failures[:FAILURES_IN_ALL], separators=(",", ":")))
                   raise TrainError(f"{len(failed)} failed: {', '.join(failed)}" +
                                    (f"; not built because of them: {', '.join(blocked)}" if blocked else "") +
                                    ". Nothing is published.")
@@ -2472,8 +2581,8 @@ jobs:
               # Pack before testing: a pin bumped to the train version can only restore once the upstream package is in
               # the local feed, and the project order puts it there first. Publishing is still gated on the tests below.
               for path in repo["ships"]:
-                  run(["dotnet", "pack", path, "-c", "Release", "-o", FEED,
-                       *pack_properties(plan["build"], plan["revision"])], cwd=pack, env=env)
+                  run_reported(["dotnet", "pack", path, "-c", "Release", "-o", FEED,
+                                *pack_properties(plan["build"], plan["revision"])], cwd=pack, env=env)
               for path in repo["ships"]:
                   project = next(p for p in repo["projects"] if p["path"] == path)
                   packages.append({"repo": name, **check_package(project["id"], train[project["id"]], train)})
@@ -2483,7 +2592,7 @@ jobs:
                       args.append(f"-p:{SWITCH}=true")
                   args += repo["test-args"].split() if repo["test-args"] else []
                   # test-env: the manifest's acknowledgements for the runner, e.g. a suite's "no emulator here" variable.
-                  run(args, cwd=src, env={**env, **repo.get("test-env", {})})
+                  run_reported(args, cwd=src, env={**env, **repo.get("test-env", {})})
               else:
                   log(f"{name}: tests skipped (\"test\": false in the manifest)")
               log("::endgroup::")
@@ -2500,11 +2609,11 @@ jobs:
               passes against the versions this train packed and pinned."""
               test_env = {**env, **repo.get("test-env", {})}
               if repo.get("build_file"):
-                  run(["dotnet", "build", repo["build_file"], "-c", "Release"], cwd=src, env=test_env)
+                  run_reported(["dotnet", "build", repo["build_file"], "-c", "Release"], cwd=src, env=test_env)
               if repo["test"]:
                   args = ["dotnet", "test", repo["solution_file"], "-c", "Release"]
                   args += repo["test-args"].split() if repo["test-args"] else []
-                  run(args, cwd=src, env=test_env)
+                  run_reported(args, cwd=src, env=test_env)
               else:
                   log(f"{repo['repo']}: tests skipped (\"test\": false in the manifest)")
 
@@ -3041,6 +3150,7 @@ jobs:
           key: nuget-${{ runner.os }}-train-${{ hashFiles('_train/src/**/*.csproj', '_train/src/**/Directory.Build.*', '_train/src/**/nuget.config') }}
 
       - name: Build, test and pack into the local feed
+        id: build
         if: ${{ steps.plan.outputs.selected != '' }}
         env:
           PACKAGES_TOKEN: ${{ github.token }}
@@ -3379,13 +3489,18 @@ jobs:
           TRAIN_CONCLUSION: ${{ (needs.source.result == 'success' && needs.train.result == 'success' && needs.release.result == 'success') && 'success' || ((needs.source.result == 'failure' || needs.train.result == 'failure' || needs.release.result == 'failure') && 'failure' || 'cancelled') }}
           TRAIN_RELEASE: ${{ needs.release.outputs.merryn-release }}
           FRONTEND_GATES: ${{ needs.frontend-gates.result }}
+          # The build job ran the repositories' code, so its list is data: checked against the source job's record.
+          TRAIN_FAILURES: ${{ needs.train.outputs.failures }}
+          TRAIN_SOURCE_RECORD: ${{ needs.source.outputs.record }}
         run: |
           cat > "$RUNNER_TEMP/merryn_report.py" <<'MERRYN_REPORT_PY'
           """The run's outcome on the train in Merryn, and on a live success what it shipped, so Merryn records the release:
           per repository the commit, the train/<version> tag and the item keys its commits name since the previous train.
-          Frontends are kept only when their gates passed (the caller then promotes them). Best effort."""
+          Frontends are kept only when their gates passed (the caller then promotes them). A failed build's failing test classes
+          and build errors follow in a report of their own, from which Merryn files one blocker each. Best effort."""
           import json
           import os
+          import re
           import urllib.error
           import urllib.parse
           import urllib.request
@@ -3411,19 +3526,58 @@ jobs:
               return out
 
 
+          SHAPES = {"project": re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.-]{0,149}"), "code": re.compile(r"[A-Za-z][A-Za-z0-9-]{0,39}"),
+                    "test": re.compile(r"[A-Za-z_][A-Za-z0-9_+`]{0,199}")}
+
+
+          def failures():
+              """The build job's failures: only of repositories the source job recorded, only fields of the expected shape."""
+              try:
+                  listed, record = json.loads(e("TRAIN_FAILURES") or "[]"), json.loads(e("TRAIN_SOURCE_RECORD") or "{}")
+              except ValueError:
+                  return []
+              known = record.get("repos") if isinstance(record, dict) else None
+              out = []
+              for f in listed[:40] if isinstance(listed, list) and isinstance(known, dict) else []:
+                  if not isinstance(f, dict) or not isinstance(f.get("repo"), str) or f["repo"] not in known:
+                      continue
+                  kept = {k: f[k] for k, shape in SHAPES.items() if isinstance(f.get(k), str) and shape.fullmatch(f[k])}
+                  if "code" not in kept and "test" not in kept:
+                      continue
+                  message = f["message"] if isinstance(f.get("message"), str) else ""
+                  message = "".join(c for c in message.replace("```", "'" * 3) if c == "\n" or c.isprintable())[:600]
+                  out.append({"repo": f["repo"], **kept, "message": message})
+              return out
+
+
+          def post(api, train, payload, timeout):
+              req = urllib.request.Request(f"{api}/train-runs/{urllib.parse.quote(train, safe='')}/report", method="POST",
+                                           data=json.dumps(payload).encode(), headers={"Content-Type": "application/json"})
+              return urllib.request.urlopen(req, timeout=timeout)
+
+
           def main():
               train, api = e("MERRYN_TRAIN"), e("MERRYN_API").rstrip("/")
               if not (train and e("MERRYN_DISPATCH") and api):
                   return
               payload = body()
-              req = urllib.request.Request(f"{api}/train-runs/{urllib.parse.quote(train, safe='')}/report", method="POST",
-                                           data=json.dumps(payload).encode(), headers={"Content-Type": "application/json"})
               try:
-                  with urllib.request.urlopen(req, timeout=30) as res:
+                  with post(api, train, payload, 30) as res:
                       print(f"Merryn: run recorded as {payload['conclusion']} ({res.status})"
                             + (f", release {payload['version']} with {len(payload['repos'])} repositor(ies)." if "version" in payload else "."))
               except (urllib.error.URLError, OSError) as err:
                   print(f"::warning::Merryn did not take the run's outcome ({err}); the holder records it with record_train_run.")
+                  return
+              found = failures() if payload["conclusion"] == "failure" else []
+              if not found:
+                  return
+              # Merryn takes a repeat of the same conclusion and files what it adds, so the outcome never waits for tickets.
+              try:
+                  with post(api, train, {**payload, "failures": found}, 120) as res:
+                      print(f"Merryn: {len(found)} failure(s) reported as blockers ({res.status}).")
+              except (urllib.error.URLError, OSError) as err:
+                  print(f"::warning::Merryn has the outcome but did not take the {len(found)} failure(s) ({err}); "
+                        "the holder adds them with record_train_run.")
 
 
           if __name__ == "__main__":

@@ -241,6 +241,91 @@ class Report(unittest.TestCase):
         self.assertNotIn("repos", self.body(TRAIN_CONCLUSION="success", TRAIN_RELEASE=""))
         self.assertNotIn("repos", self.body(TRAIN_CONCLUSION="success", TRAIN_RELEASE="not json"))
 
+    # --- a failed build's failures: Merryn files one blocker ticket each ------------------------------------------------
+
+    RECORD = json.dumps({"repos": {"Lib": {"sha": "a" * 40}, "meshNet": {"sha": "b" * 40}}})
+
+    def failures(self, listed, record=RECORD):
+        from unittest.mock import patch
+        text = listed if isinstance(listed, str) else json.dumps(listed)
+        with patch.dict(os.environ, {"TRAIN_FAILURES": text, "TRAIN_SOURCE_RECORD": record}):
+            return self.report.failures()
+
+    def test_the_failures_are_wired_from_the_build_job_and_checked_against_the_source_record(self):
+        jobs = workflow()["jobs"]
+        self.assertEqual(jobs["train"]["outputs"]["failures"], "${{ steps.build.outputs.failures }}")
+        build = next(s for s in jobs["train"]["steps"] if s.get("id") == "build")
+        self.assertTrue(build["run"].endswith('train.py" build'))
+        env = next(s for s in jobs["merryn-report"]["steps"] if s.get("name") == "Report the run to Merryn")["env"]
+        self.assertEqual(env["TRAIN_FAILURES"], "${{ needs.train.outputs.failures }}")
+        self.assertEqual(env["TRAIN_SOURCE_RECORD"], "${{ needs.source.outputs.record }}")
+
+    def test_only_a_recorded_repository_s_well_formed_failures_are_kept(self):
+        kept = [{"repo": "meshNet", "test": "SeedTests", "message": "one\ntwo"},
+                {"repo": "Lib", "project": "Lib.Core", "code": "CS0535", "message": ""}]
+        self.assertEqual(self.failures([
+            *kept, {"repo": "Elsewhere", "test": "SeedTests"}, {"repo": "Lib", "message": "names nothing"},
+            {"repo": "Lib", "test": "a b\nc"}, {"repo": ["Lib"], "code": "X1"}, "text", None]), kept)
+        fenced = self.failures([{"repo": "Lib", "code": "CS1", "project": "../x", "message": "```\x1b" + "y" * 900, "extra": 1}])
+        self.assertEqual(sorted(fenced[0]), ["code", "message", "repo"])
+        self.assertTrue(fenced[0]["message"].startswith("'''yyy"))
+        self.assertEqual(len(fenced[0]["message"]), 600)
+        self.assertEqual(len(self.failures([kept[0]] * 90)), 40)
+
+    def test_anything_but_a_list_against_a_record_is_nothing(self):
+        for listed, record in (("", self.RECORD), ("not json", self.RECORD), ("{}", self.RECORD), ('[{"repo":"Lib","code":"X1"}]', ""),
+                               ('[{"repo":"Lib","code":"X1"}]', "[]")):
+            with self.subTest(listed=listed, record=record):
+                self.assertEqual(self.failures(listed, record), [])
+
+    def sent(self, statuses=(), **env):
+        """main() against a fake Merryn: every body it POSTed, answering each with the next of statuses (then 200)."""
+        from unittest.mock import patch
+        bodies, answers = [], list(statuses)
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_POST(self):
+                bodies.append((self.path, json.loads(self.rfile.read(int(self.headers["Content-Length"])))))
+                self.send_response(answers.pop(0) if answers else 200)
+                self.end_headers()
+
+            def log_message(self, *args):
+                pass
+
+        server = HTTPServer(("127.0.0.1", 0), Handler)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        out = io.StringIO()
+        try:
+            with patch.dict(os.environ, {**self.env, "MERRYN_API": f"http://127.0.0.1:{server.server_port}/api/v1",
+                                         "MERRYN_TRAIN": "coordinator:train-3", "TRAIN_SOURCE_RECORD": self.RECORD,
+                                         "TRAIN_FAILURES": json.dumps([{"repo": "Lib", "test": "SeedTests", "message": "m"}]), **env}), \
+                    contextlib.redirect_stdout(out):
+                self.report.main()
+        finally:
+            server.shutdown()
+            server.server_close()
+        return bodies, out.getvalue()
+
+    def test_a_failed_run_s_outcome_goes_first_and_its_failures_follow_in_a_repeat(self):
+        bodies, _ = self.sent(TRAIN_CONCLUSION="failure")
+        self.assertEqual([path for path, _ in bodies], ["/api/v1/train-runs/coordinator%3Atrain-3/report"] * 2)
+        first, second = (body for _, body in bodies)
+        self.assertNotIn("failures", first)
+        self.assertEqual(second, {**first, "failures": [{"repo": "Lib", "test": "SeedTests", "message": "m"}]})
+
+    def test_no_failures_are_sent_for_another_outcome_an_empty_list_or_a_refused_report(self):
+        self.assertEqual(len(self.sent(TRAIN_CONCLUSION="success")[0]), 1)
+        self.assertEqual(len(self.sent(TRAIN_CONCLUSION="failure", TRAIN_FAILURES="")[0]), 1)
+        bodies, out = self.sent(statuses=[403], TRAIN_CONCLUSION="failure")
+        self.assertEqual(len(bodies), 1)
+        self.assertIn("did not take the run's outcome", out)
+
+    def test_refused_failures_leave_the_outcome_and_a_warning(self):
+        bodies, out = self.sent(statuses=[200, 500], TRAIN_CONCLUSION="failure")
+        self.assertEqual(len(bodies), 2)
+        self.assertIn("run recorded as failure", out)
+        self.assertIn("did not take the 1 failure(s)", out)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

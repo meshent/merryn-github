@@ -359,6 +359,11 @@ job starts, with Merryn's reason, which names the holder. For a live run Merryn 
 approved; the gate reads each repository's split (else `ref`) with `git ls-remote` and fails when any head moved, since
 a moved head voids the approval. A token is valid for one run only. The last job, `merryn-report`, POSTs the train job's
 conclusion to `<merryn-api>/train-runs/<train>/report` (best effort; the holder can record it with `record_train_run`).
+When the build job failed, a second POST repeats the conclusion with `failures`: each failing test class, and each
+compiler or restore error code per project, at most 10 a repository and 40 a run, read from the commands' output. Merryn
+files one blocker ticket for each, or finds the one this train already has. The build job ran the repositories' code, so its
+list is data: `merryn-report` keeps only entries that name a repository the source job recorded and have the expected shape.
+A failure outside the build job (a release check, a frontend gate) still sends the conclusion only.
 A caller that sets neither input runs as before. `tests/release-train/test_merryn_gate.py` tests the gate script
 (extracted from the workflow) against a fake Merryn, and the job wiring. The script lives inside the workflow file, so a pinned tag pins the logic too.
 `tests/release-train/test_train.py` extracts it from there and tests it: run it with Python 3 and PyYAML, and add
