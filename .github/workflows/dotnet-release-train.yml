@@ -173,7 +173,7 @@ on:
         description: "The hosts whose main this run moved, comma-separated (empty when none, and on a dry run): the caller's cue to deploy once"
         value: ${{ jobs.release.outputs.hosts-promoted }}
       published-packages:
-        description: "The name of this run's artifact holding exactly the packages the live train pushed to its feed (empty on a dry run, when nothing shipped, and when the publish failed). For a caller that also pushes some of them to another feed, e.g. nuget.org through Trusted Publishing: a caller job with `id-token: write` downloads it, so this workflow never asks for an OIDC token itself"
+        description: "The name of this run's artifact holding exactly the packages the live train pushed to its feed (empty on a dry run, when nothing shipped, when the publish failed, and when the artifact could not be stored). For a caller that also pushes some of them to another feed, e.g. nuget.org through Trusted Publishing: a caller job with `id-token: write` downloads it, so this workflow never asks for an OIDC token itself"
         value: ${{ jobs.release.outputs.published-packages }}
       frontends-ready:
         description: "repo=sha entries, comma-separated: the manifest's frontends this live train selected, set only when every one's gate passed in the frontend-gates job and the train promoted every repository and host it selected (empty on a dry run, when none rode, when a gate failed, or when anything stranded). The caller promotes them after its deploy by calling this workflow again with promote-only set to this and version to the train version"
@@ -1442,11 +1442,11 @@ jobs:
 
           def archive_frontends(manifest, record, repositories):
               """The frontend-gates job's input, made by the trusted source stage: each riding frontend's tree at the sha the
-              source stage resolved, as a tar under FRONTENDS (uploaded as one artifact), and one matrix row per frontend
+              source stage resolved, as a tar under FRONTENDS (handed over in one cache entry), and one matrix row per frontend
               with that tar's SHA-256, which the gate job checks before it extracts anything. The gate job gets the source
               this way, not by cloning: it holds no token, so nothing the gate runs (the repository's scripts, every npm
               dependency's install script) can reach one; and the digest comes from this stage's job outputs, so another
-              job replacing the artifact cannot change what is gated. Returns the rows; record["frontends"] names them."""
+              job replacing the archive cannot change what is gated. Returns the rows; record["frontends"] names them."""
               rows = []
               FRONTENDS.mkdir(parents=True, exist_ok=True)
               for front in manifest["frontends"]:
@@ -1456,7 +1456,7 @@ jobs:
                       continue
                   tar = FRONTENDS / f"{name}.tar"
                   local_git(["archive", "--format=tar", "-o", tar, entry["sha"]], cwd=dest)
-                  rows.append({"repo": name, "sha": entry["sha"], "gate": front["gate"], "artifact": "release-train-frontends",
+                  rows.append({"repo": name, "sha": entry["sha"], "gate": front["gate"],
                                "digest": sha256_of(tar)})
               record["frontends"] = [{"repo": row["repo"], "sha": row["sha"]} for row in rows]
               return rows
@@ -3008,15 +3008,18 @@ jobs:
                   sys.exit(1)
           TRAIN_PY
 
-      - uses: actions/download-artifact@v4
+      # From the Actions cache, not an artifact (see the source job's save for why that is safe here and only here).
+      - name: Take the source handoff
+        uses: actions/cache/restore@v4
         with:
-          name: release-train-handoff
-          path: ${{ runner.temp }}/handoff-archive
+          path: _transfer/handoff.tar
+          key: release-train-handoff-${{ github.run_id }}-${{ needs.source.outputs.handoff-digest }}
+          fail-on-cache-miss: true
 
       # The source job's digest, from its outputs: a handoff another job replaced is refused before anything is read.
       - name: Unseal the source handoff
         env:
-          TRAIN_ARCHIVE: ${{ runner.temp }}/handoff-archive/handoff.tar
+          TRAIN_ARCHIVE: ${{ github.workspace }}/_transfer/handoff.tar
           TRAIN_ARCHIVE_DIGEST: ${{ needs.source.outputs.handoff-digest }}
         run: python3 "$RUNNER_TEMP/train.py" unseal-handoff
 
@@ -3068,17 +3071,19 @@ jobs:
         with:
           name: release-train-build
           path: ${{ runner.temp }}/build-output/build.tar
-          retention-days: 7
+          retention-days: 1
 
       - name: Upload the local feed (dry run)
         if: ${{ inputs.dry-run && steps.plan.outputs.selected != '' }}
+        # For a person to look at, so a full artifact quota never fails the dry run.
+        continue-on-error: true
         uses: actions/upload-artifact@v4
         with:
           name: release-train-${{ steps.plan.outputs.version }}
           path: |
             _train/feed/*.nupkg
             _train/plan.json
-          retention-days: 7
+          retention-days: 1
 
   # THE SOURCE STAGE (trusted, coordinator:C155): a fresh runner, the reusable workflow's own script, and the repos token.
   # It runs no file of any repository. It validates the caller's manifest (its organization is the caller's own, every
@@ -3135,24 +3140,28 @@ jobs:
       - name: Seal the handoff
         id: seal
         env:
-          TRAIN_ARCHIVE: ${{ runner.temp }}/handoff-archive/handoff.tar
+          TRAIN_ARCHIVE: ${{ github.workspace }}/_transfer/handoff.tar
         run: python3 "$RUNNER_TEMP/train.py" seal-handoff
 
-      - name: Upload the handoff for the build job
-        uses: actions/upload-artifact@v4
+      # The two large files go through the Actions cache, which has its own allowance per repository; artifact storage is
+      # billed to the organization, and a full quota stopped a live train here (2026-12-23). Restoring a cache entry
+      # writes wherever its archive says, so an entry other code could have written must never be restored next to a
+      # token. That is why only these two do it: both are saved here, before any repository's code has run in this run,
+      # under a key nobody can know earlier (the content's own SHA-256; an entry is never overwritten), and both are read
+      # by jobs that hold no secret. The build's output and the published packages stay artifacts.
+      - name: Hand the source to the build job
+        uses: actions/cache/save@v4
         with:
-          name: release-train-handoff
-          path: ${{ runner.temp }}/handoff-archive/handoff.tar
-          retention-days: 1
+          path: _transfer/handoff.tar
+          key: release-train-handoff-${{ github.run_id }}-${{ steps.seal.outputs.digest }}
 
       # The frontend-gates job's only input: each riding frontend's tree at the sha this job resolved (archive_frontends).
-      - name: Upload the frontends' sources for their gates
+      - name: Hand the frontends' sources to their gates
         if: ${{ steps.source.outputs.frontends-matrix != '' && steps.source.outputs.frontends-matrix != '[]' }}
-        uses: actions/upload-artifact@v4
+        uses: actions/cache/save@v4
         with:
-          name: release-train-frontends
-          path: _frontends/*.tar
-          retention-days: 7
+          path: _frontends
+          key: release-train-frontends-${{ github.run_id }}-${{ steps.seal.outputs.digest }}
 
   # THE RELEASE STAGE (trusted, coordinator:C155): a fresh runner, the reusable workflow's own script, both tokens, and no
   # file of any repository ever executed. It takes the build job's sealed output only when its SHA-256 is the build job's
@@ -3232,19 +3241,22 @@ jobs:
         run: python3 "$RUNNER_TEMP/train.py" publish
 
       # The packages the publish step just pushed, for the caller (output published-packages). Only after a successful
-      # publish, so a caller never re-publishes a half-train elsewhere.
+      # publish, so a caller never re-publishes a half-train elsewhere. The packages are on the feed by now, so a failed
+      # upload (a full artifact quota) must not stop the promotion: published-packages is then empty.
       - name: Upload the published packages
+        id: published-upload
+        continue-on-error: true
         if: ${{ !inputs.dry-run && steps.verify.outcome == 'success' && steps.verify.outputs.selected != '' }}
         uses: actions/upload-artifact@v4
         with:
           name: release-train-${{ steps.verify.outputs.version }}-published
           path: _train/release/feed/*.nupkg
           if-no-files-found: error
-          retention-days: 7
+          retention-days: 3
 
       - name: Name the published packages' artifact
         id: published
-        if: ${{ !inputs.dry-run && steps.verify.outcome == 'success' && steps.verify.outputs.selected != '' }}
+        if: ${{ steps.published-upload.outcome == 'success' }}
         run: echo "artifact=release-train-${{ steps.verify.outputs.version }}-published" >> "$GITHUB_OUTPUT"
 
       - name: Promote (fast-forward main, tag train/<version>)
@@ -3296,14 +3308,16 @@ jobs:
       FRONTEND_SHA: ${{ matrix.frontend.sha }}
       FRONTEND_DIGEST: ${{ matrix.frontend.digest }}
     steps:
-      - uses: actions/download-artifact@v4
+      - name: Take the frontends' sources
+        uses: actions/cache/restore@v4
         with:
-          name: ${{ matrix.frontend.artifact }}
-          path: ${{ runner.temp }}/frontends
+          path: _frontends
+          key: release-train-frontends-${{ github.run_id }}-${{ needs.source.outputs.handoff-digest }}
+          fail-on-cache-miss: true
 
       - name: Extract the archived tree
         env:
-          FRONTEND_ARCHIVES: ${{ runner.temp }}/frontends
+          FRONTEND_ARCHIVES: ${{ github.workspace }}/_frontends
         run: |
           python3 - <<'EXTRACT_PY'
           """The frontend's tree at the sha the train will promote, into the workspace (so its .nvmrc can pick Node). The

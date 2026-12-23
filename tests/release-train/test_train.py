@@ -323,7 +323,7 @@ class Unit(unittest.TestCase):
         for name, job in workflow["jobs"].items():
             self.assertNotIn("runner.", json.dumps(job.get("env", {})), name)
         # No prefix restore of the NuGet cache, and no cache at all for a manifest whose gates run in this cache scope.
-        cache = next(st for st in workflow["jobs"]["train"]["steps"] if st.get("uses", "").startswith("actions/cache"))
+        cache = next(st for st in workflow["jobs"]["train"]["steps"] if st.get("uses", "").startswith("actions/cache@"))
         self.assertNotIn("restore-keys", cache["with"])
         self.assertIn("steps.plan.outputs.nuget-cache == 'on'", cache["if"])
         ready = (workflow.get("on") or workflow[True])["workflow_call"]["outputs"]["frontends-ready"]["value"]
@@ -1439,7 +1439,7 @@ class Frontends(Fixture):
         job_env = yaml.safe_load(WORKFLOW.read_text(encoding="utf-8"))["jobs"]["frontend-gates"].get("env", {})
         contexts = {"${{ matrix.frontend.repo }}": row["repo"], "${{ matrix.frontend.sha }}": row["sha"],
                     "${{ matrix.frontend.digest }}": row["digest"], "${{ toJSON(matrix.frontend.gate) }}": json.dumps(row["gate"]),
-                    "${{ runner.temp }}": str(self.root)}
+                    "${{ github.workspace }}/_frontends": str(self.root / "frontends")}
 
         def fill(value):
             for expression, actual in contexts.items():
@@ -1447,8 +1447,8 @@ class Frontends(Fixture):
             self.assertNotIn("${{", value)
             return value
 
-        # The source stage wrote the archives to TRAIN_FRONTENDS (root/frontends); the job downloads them to
-        # $RUNNER_TEMP/frontends, so the runner's temp folder is root here.
+        # The source stage wrote the archives to TRAIN_FRONTENDS, root/frontends here; the job restores that same folder
+        # into its own workspace.
         base = {"PATH": os.environ["PATH"], "GITHUB_WORKSPACE": str(workspace), "GITHUB_STEP_SUMMARY": str(self.gate_summary),
                 "RUNNER_TEMP": str(self.root), **{k: fill(str(v)) for k, v in job_env.items()}}
         output = ""
@@ -1478,7 +1478,7 @@ class Frontends(Fixture):
         self.assertEqual(state["repos"]["Web"]["items"], [])                     # main..sha only: not main's own (test:T1)
         rows = json.loads(self.outputs()["frontends-matrix"])
         archive = self.root / "frontends" / "Web.tar"
-        self.assertEqual(rows, [{"repo": "Web", "sha": sha, "gate": self.GATE, "artifact": "release-train-frontends",
+        self.assertEqual(rows, [{"repo": "Web", "sha": sha, "gate": self.GATE,
                                  "digest": self.module.sha256_of(archive)}])
         with tarfile.open(archive) as tar:
             self.assertEqual(tar.extractfile("src/index.html").read(), b"<p>v2</p>")
@@ -2685,6 +2685,40 @@ class Boundary(unittest.TestCase):
         gate = next(st for st in self.jobs["frontend-gates"]["steps"] if st.get("name") == "Extract the archived tree")
         self.assertIn("FRONTEND_DIGEST", gate["run"])
         self.assertEqual(self.jobs["frontend-gates"]["env"]["FRONTEND_DIGEST"], "${{ matrix.frontend.digest }}")
+
+    def test_only_the_source_job_s_two_archives_use_the_cache_and_no_job_with_a_secret_restores_one(self):
+        """Restoring a cache entry writes wherever its archive says, so an entry that repository code could have saved must
+        never be restored beside a token. The handoff and the frontends' sources are saved by the source job, before any
+        repository code runs, under their content's digest, and read by the two jobs that hold no secret."""
+        moved = {}
+        for name, job in self.jobs.items():
+            for step in job.get("steps", []):
+                uses = str(step.get("uses", ""))
+                if uses.startswith("actions/cache/"):
+                    moved.setdefault((name, uses), []).append((step["with"]["path"], step["with"]["key"]))
+                    self.assertIs(step["with"].get("fail-on-cache-miss", False), uses.startswith("actions/cache/restore"))
+        run = "${{ github.run_id }}-${{ "
+        saved, read = run + "steps.seal.outputs.digest }}", run + "needs.source.outputs.handoff-digest }}"
+        self.assertEqual(moved, {
+            ("source", "actions/cache/save@v4"): [("_transfer/handoff.tar", "release-train-handoff-" + saved),
+                                                  ("_frontends", "release-train-frontends-" + saved)],
+            ("train", "actions/cache/restore@v4"): [("_transfer/handoff.tar", "release-train-handoff-" + read)],
+            ("frontend-gates", "actions/cache/restore@v4"): [("_frontends", "release-train-frontends-" + read)]})
+        for name in ("source", "release", "merryn-gate"):
+            self.assertNotIn("actions/cache@", json.dumps(self.jobs[name]), name)
+
+    def test_a_full_artifact_quota_never_stops_a_published_train_from_promoting(self):
+        steps = self.jobs["release"]["steps"]
+        upload = next(st for st in steps if st.get("name") == "Upload the published packages")
+        self.assertIs(upload["continue-on-error"], True)
+        named = next(st for st in steps if st.get("id") == "published")
+        self.assertEqual(named["if"], "${{ steps.published-upload.outcome == 'success' }}")
+        self.assertEqual(upload["id"], "published-upload")
+        # Artifact storage is billed by size and days: every artifact here is small and short-lived.
+        for job in self.jobs.values():
+            for step in job.get("steps", []):
+                if str(step.get("uses", "")).startswith("actions/upload-artifact"):
+                    self.assertLessEqual(step["with"]["retention-days"], 3, step.get("name"))
 
     def test_the_release_job_acts_on_none_of_the_build_job_s_outputs_but_its_digest(self):
         """coordinator:C155 review: build code can write the build job's outputs. Verify runs whatever they say (and fails
