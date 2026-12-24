@@ -5,7 +5,9 @@ The script is extracted from the workflow file itself, so these always test the 
     python3 tests/release-train/test_train.py            # unit tests (needs only Python 3 and PyYAML)
     TRAIN_DOTNET=1 python3 tests/release-train/test_train.py   # also the end-to-end tests on throwaway repos (needs dotnet)
 """
+import contextlib
 import importlib.util
+import io
 import json
 import os
 import shutil
@@ -15,6 +17,7 @@ import sys
 import tarfile
 import tempfile
 import textwrap
+import threading
 import time
 import unittest
 import zipfile
@@ -176,6 +179,150 @@ class Unit(unittest.TestCase):
         state = json.loads(self.train.PLAN.read_text())
         self.assertEqual([p["id"] for p in state["packages"]], ["Low.Lib", "Mid.Lib", "Side.Lib"])
         self.assertEqual((state["failed"], state["blocked"]), ({}, {}))
+
+    # --- what failed, for Merryn (merryn-report sends it, one blocker ticket per entry) --------------------------------
+
+    TEST_OUTPUT = """\
+  Lib.Tests -> /w/src/Lib/Lib/Lib.Tests/bin/Release/net11.0/Lib.Tests.dll
+[xUnit.net 00:05:09.60]     Lib.Tests.SeedTests.Every_property_has_a_seed [FAIL]
+  Failed Lib.Tests.SeedTests.Every_property_has_a_seed [8 ms]
+  Error Message:
+   Assert.Equal() Failure: Collections differ
+Expected: ["A", "B"]
+Actual:   ["A"]
+  Stack Trace:
+     at Lib.Tests.SeedTests.Every_property_has_a_seed() in /w/src/Lib/SeedTests.cs:line 189
+  Failed Lib.Tests.SeedTests.Other(name: "a.b (c)", n: 1) [1 m 2 s]
+  Error Message:
+   not kept: the class is reported once
+  Failed Lib.Tests.Outer+PlanTests.Startup_plan [< 1 ms]
+  Error Message:
+   Missing containers: plans
+  Stack Trace:
+  Failed A display name with no class [3 ms]
+Failed!  - Failed:     4, Passed:  9391, Skipped:     0, Total:  9395, Duration: 9 m 56 s - Lib.Tests.dll (net11.0)
+"""
+
+    def read(self, text):
+        reader = self.train.FailureReader()
+        for line in text.splitlines(True):
+            reader.feed(line)
+        return reader.failures()
+
+    def test_a_test_run_s_output_names_each_failing_class_once_with_its_first_message(self):
+        found = self.read(self.TEST_OUTPUT)
+        self.assertEqual([f.get("test") or f["code"] for f in found], ["SeedTests", "Outer+PlanTests", "test-failed"])
+        self.assertEqual(found[0]["message"], "Lib.Tests.SeedTests.Every_property_has_a_seed\n"
+                         "Assert.Equal() Failure: Collections differ\nExpected: [\"A\", \"B\"]\nActual:   [\"A\"]\n"
+                         "(and 1 more like it in this run)")
+        self.assertEqual(found[1]["message"], "Lib.Tests.Outer+PlanTests.Startup_plan\nMissing containers: plans")
+
+    def test_a_build_s_output_names_each_error_code_once_per_project(self):
+        error = "/w/src/Lib/Api/Host.cs(12,5): error CS0535: 'Host' does not implement 'IHost.Run()' [/w/src/Lib/Api/meshNet.Api.csproj::TargetFramework=net11.0]"
+        found = self.read("\n".join([
+            "/w/src/Lib/A.cs(1,1): warning CS0618: 'X' is obsolete: error-prone [/w/src/Lib/A.csproj]", error, "\x1b[31m" + error + "\x1b[0m",
+            "/w/src/Lib/Down.csproj : error NU1605: Warning As Error: Detected package downgrade [/w/src/Lib/All.slnx]",
+            "MSBUILD : error MSB1009: Project file does not exist.", "Build FAILED.", "    2 Error(s)"]) + "\n")
+        self.assertEqual([(f.get("project"), f["code"]) for f in found],
+                         [("meshNet.Api", "CS0535"), ("Down", "NU1605"), (None, "MSB1009")])  # a solution's restore error: the project it names
+        self.assertEqual(found[0]["message"], "'Host' does not implement 'IHost.Run()'")  # printed twice, one error
+        found = self.read("".join(f"/w/A.cs({n},1): error CS0103: The name 'x{n}' does not exist [/w/A.csproj]\n" for n in (1, 2, 3, 1, 2, 3)))
+        self.assertEqual([f["message"] for f in found], ["The name 'x1' does not exist\n(and 2 more like it in this run)"])
+
+    def test_a_single_project_s_restore_error_names_that_project(self):
+        found = self.read("/w/R.csproj : error NU1102: Unable to find package X with version (>= 9)\n"
+                          "/w/R.csproj : error NU1102:   - Found 85 version(s) in nuget.org [ Nearest version: 2.9.3 ]\n")
+        self.assertEqual([(f.get("project"), f["code"]) for f in found], [("R", "NU1102")])
+
+    def test_a_display_name_with_a_dot_is_not_a_class_and_a_huge_line_costs_nothing(self):
+        found = self.read("  Failed appsettings.json is valid [1 ms]\n" + "x: error CS1: " + " " * 1_000_000 + "y\n")
+        self.assertEqual([(f.get("test"), f.get("code")) for f in found], [(None, "test-failed")])
+
+    def test_a_compiler_error_a_failed_test_prints_is_the_test_s_message_not_a_build_error(self):
+        found = self.read("  Failed Gen.Tests.RoslynTests.Compiles [8 ms]\n  Error Message:\n   (3,1): error CS0103: no x\n  Standard Output Messages:\n"
+                          " Program.cs(1,1): error CS0246: no y\n/w/B.cs(1,1): error CS0535: real [/w/B.csproj]\n")
+        self.assertEqual([(f.get("test"), f.get("code")) for f in found], [("RoslynTests", None), (None, "CS0535")])
+        self.assertIn("(3,1): error CS0103: no x", found[0]["message"])
+
+    def test_the_failures_output_fits_one_environment_variable(self):
+        many = [{"repo": "Lib", "test": f"T{i}", "message": "\u2192" * 600} for i in range(60)]
+        text = self.train.failures_output(many)
+        self.assertLessEqual(len(text.encode()), self.train.FAILURES_BYTES)
+        self.assertEqual(json.loads(text), many[:len(json.loads(text))])
+        self.assertEqual(len(json.loads(self.train.failures_output([{"repo": "Lib", "code": "x"}] * 60))), 40)
+
+    def test_a_reported_command_s_output_reaches_the_log_and_its_failure_names_what_broke(self):
+        script = Path(self.tmp.name) / "out.py"
+        script.write_text("import sys\nprint(" + repr(self.TEST_OUTPUT) + ")\nsys.exit(int(sys.argv[1]))\n")
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), self.assertRaises(self.train.TrainError) as raised:
+            self.train.run_reported([sys.executable, script, "3"])
+        self.assertIn("command failed (3)", str(raised.exception))
+        self.assertEqual(len(raised.exception.failures), 3)
+        self.assertIn("Failed!  - Failed:     4", out.getvalue())
+        with contextlib.redirect_stdout(out):
+            self.train.run_reported([sys.executable, script, "0"])  # a command that passes fails nothing
+
+    def test_a_reported_command_ends_when_it_exits_even_if_a_server_it_left_running_holds_its_output(self):
+        from unittest.mock import patch
+        script = "import subprocess, sys; subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(8)']); print('done')"
+        real, joined = threading.Thread.join, []
+
+        def join(thread, timeout=None):
+            joined.append(timeout)
+            return real(thread, 0.5)
+
+        started = time.monotonic()
+        with contextlib.redirect_stdout(io.StringIO()), patch.object(threading.Thread, "join", join):
+            self.train.run_reported([sys.executable, "-c", script])
+        self.assertEqual(joined, [15])
+        self.assertLess(time.monotonic() - started, 6)
+
+    def test_a_trusted_stage_refuses_a_reported_dotnet_command_too(self):
+        self.train.trusted_stage()
+        with self.assertRaises(self.train.TrainError) as raised:
+            self.train.run_reported(["dotnet", "test", "A.slnx"])
+        self.assertIn("a trusted stage runs no repository code", str(raised.exception))
+
+    def test_the_build_hands_on_every_failed_repository_s_failures_bounded_and_nothing_when_it_passes(self):
+        from unittest.mock import patch
+        self.train.PLAN.parent.mkdir(parents=True, exist_ok=True)
+        names = ["Many", "Plain", "Good"]
+        plan = {"version": "0.0.1", "train_ids": [], "dry_run": True, "repo_order": names, "selected": names,
+                "repo_edges": {}, "packages": [], "repos": {n: {"repo": n, "projects": []} for n in names}}
+        many = [{"test": f"T{i}Tests", "message": "m"} for i in range(25)]
+
+        def build_repo(plan, name, *rest):
+            if name == "Many":
+                raise self.train.TrainError("command failed (1): dotnet test", many)
+            if name == "Plain":
+                raise self.train.TrainError("Lib.Core packed at the wrong version")
+            return []
+
+        out = Path(self.tmp.name) / "github_output"
+        self.train.PLAN.write_text(json.dumps(plan))
+        with patch.dict(os.environ, GITHUB_OUTPUT=str(out)), patch.object(self.train, "build_repo", build_repo):
+            with self.assertRaises(self.train.TrainError):
+                self.train.cmd_build()
+        key, _, value = out.read_text().partition("=")
+        self.assertEqual((key, value.count("\n")), ("failures", 1))
+        listed = json.loads(value)
+        self.assertEqual([f["repo"] for f in listed], ["Many"] * 10 + ["Plain"])
+        self.assertEqual(listed[0], {"repo": "Many", "test": "T0Tests", "message": "m"})
+        self.assertEqual(listed[-1], {"repo": "Plain", "code": "build-failed", "message": "Lib.Core packed at the wrong version"})
+
+        out.unlink()
+        self.train.PLAN.write_text(json.dumps(plan))
+        with patch.dict(os.environ, GITHUB_OUTPUT=str(out)), patch.object(self.train, "build_repo", lambda *a: []):
+            self.train.cmd_build()
+        self.assertFalse(out.exists())
+
+    def test_a_failure_s_message_holds_no_token_code_fence_or_control_character_and_is_bounded(self):
+        from unittest.mock import patch
+        with patch.dict(os.environ, PACKAGES_TOKEN="tok-12345"):
+            text = self.train.failure_text("a ```b``` \x07tok-12345\n" + "x" * 5000)
+        self.assertTrue(text.startswith("a '''b''' ***\nxxx"))
+        self.assertEqual(len(text), 600)
 
     def test_a_host_whose_main_moved_but_whose_tag_push_failed_is_still_named_for_the_deploy(self):
         # The real promote_repo against a stubbed git: main's push succeeds, the tag push fails. The host is stranded
