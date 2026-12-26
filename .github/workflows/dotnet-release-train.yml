@@ -2720,10 +2720,6 @@ jobs:
               for package_id, reason in ship.items():
                   log(f"  + {package_id} {versions.get(package_id, '(no version: see the error above)')}: {reason}")
               output("version", version)
-              # No NuGet cache for a tenant with frontends: their gates run untrusted npm code in this caller's cache scope,
-              # and a cache entry such code plants (under any key, after an eviction, or from another branch's scope) would
-              # be restored into this job, where restored packages' build targets run beside the tokens.
-              output("nuget-cache", "off" if manifest["frontends"] else "on")
               output("selected", ",".join(selected + hosts_selected + frontends_selected))
               if not selected + hosts_selected + frontends_selected:
                   log("Nothing changed since the last train; nothing to build.")
@@ -3404,19 +3400,10 @@ jobs:
           PACKAGES_TOKEN: ${{ github.token }}
         run: python3 "$RUNNER_TEMP/train.py" plan
 
-      # Keyed on the cloned repositories' project files (no packages.lock.json: a lock file would pin every
-      # Version="*" float to its last resolution). Off for a manifest with frontends (the plan's nuget-cache output): the
-      # frontend-gates job runs untrusted npm code in the caller's cache scope, and the Actions cache answers to a job's
-      # runtime token whatever its permissions, so such code could plant an entry (under a key this job will use, after an
-      # eviction, or from another branch) that a restore here would hand the build. Exact key only for the rest: no prefix
-      # restore.
-      - name: Cache NuGet packages
-        if: ${{ inputs.promote-only == '' && steps.plan.outputs.nuget-cache == 'on' }}
-        uses: actions/cache@v4
-        with:
-          path: ~/.nuget/packages
-          key: nuget-${{ runner.os }}-train-${{ hashFiles('_train/src/**/*.csproj', '_train/src/**/Directory.Build.*', '_train/src/**/nuget.config') }}
-
+      # No NuGet cache (coordinator:C204): this job runs repository code, which can write anything into ~/.nuget/packages,
+      # and the Actions cache answers to a job's runtime token whatever its permissions, so an entry under any key can be
+      # planted too. A restored package brings build targets that run in the build, so a cache would carry one train's
+      # tampering into the next. Every train restores from the feeds.
       - name: Build, test and pack into the local feed
         id: build
         if: ${{ steps.plan.outputs.selected != '' }}

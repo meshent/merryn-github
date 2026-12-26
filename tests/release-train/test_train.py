@@ -469,10 +469,6 @@ Failed!  - Failed:     4, Passed:  9391, Skipped:     0, Total:  9395, Duration:
         # GitHub refuses the runner context in a job's env (the whole workflow then fails to load): only in steps.
         for name, job in workflow["jobs"].items():
             self.assertNotIn("runner.", json.dumps(job.get("env", {})), name)
-        # No prefix restore of the NuGet cache, and no cache at all for a manifest whose gates run in this cache scope.
-        cache = next(st for st in workflow["jobs"]["train"]["steps"] if st.get("uses", "").startswith("actions/cache@"))
-        self.assertNotIn("restore-keys", cache["with"])
-        self.assertIn("steps.plan.outputs.nuget-cache == 'on'", cache["if"])
         ready = (workflow.get("on") or workflow[True])["workflow_call"]["outputs"]["frontends-ready"]["value"]
         self.assertEqual(ready, "${{ jobs.frontend-gates.result == 'success' && jobs.release.outputs.frontends-promotable || '' }}")
 
@@ -1615,7 +1611,6 @@ class Frontends(Fixture):
         self.assertEqual(plan.returncode, 0, plan.stdout)
         self.assertEqual((self.state()["frontends"], self.state()["frontends_selected"]), (["Web"], []))
         self.assertEqual(self.outputs()["frontends-matrix"], "[]")
-        self.assertEqual(self.outputs()["nuget-cache"], "off")                   # a manifest with frontends: no cache
         self.assertIn("Nothing changed since the last train", plan.stdout)
         sha = self.commit_to("Web", "release", {"src/index.html": "<p>v2</p>"})
         plan = self.train("plan")
@@ -1687,12 +1682,6 @@ class Frontends(Fixture):
         self.assertNotEqual(done.returncode, 0, done.stdout)
         self.assertIn("promote-only promotes frontends in a call of their own", done.stdout)
         self.assertEqual((self.rev("Web", "main"), self.rev("Lib", "main")), mains)
-
-    def test_a_manifest_without_frontends_keeps_the_nuget_cache(self):
-        self.manifest([{"repo": "Lib", "test": False}])
-        plan = self.train("plan")
-        self.assertEqual(plan.returncode, 0, plan.stdout)
-        self.assertEqual(self.outputs()["nuget-cache"], "on")
 
     def test_after_a_split_train_the_frontends_promote_only_takes_the_same_split(self):
         # The README's after-deploy call passes the train's split: the gated sha is on the split branch, not on release.
@@ -2852,8 +2841,25 @@ class Boundary(unittest.TestCase):
                                                   ("_frontends", "release-train-frontends-" + saved)],
             ("train", "actions/cache/restore@v4"): [("_transfer/handoff.tar", "release-train-handoff-" + read)],
             ("frontend-gates", "actions/cache/restore@v4"): [("_frontends", "release-train-frontends-" + read)]})
-        for name in ("source", "release", "merryn-gate"):
-            self.assertNotIn("actions/cache@", json.dumps(self.jobs[name]), name)
+
+    def test_no_train_can_restore_a_cache_an_earlier_train_s_build_wrote(self):
+        """coordinator:C204: the build job runs repository code, and restored packages bring build targets that run in the
+        next build. So no job saves what the build leaves behind, and every restore names this very run and the digest the
+        trusted source job computed: a key no earlier run could have written its entry under."""
+        this_run = "${{ github.run_id }}-${{ needs.source.outputs.handoff-digest }}"
+        for name, job in self.jobs.items():
+            for step in job.get("steps", []):
+                uses = str(step.get("uses", ""))
+                # actions/cache itself restores first and saves whatever the job left there when it ends.
+                self.assertFalse(uses.startswith("actions/cache@"), f"{name}: {uses} saves what the job leaves behind")
+                if uses.startswith("actions/cache/save"):
+                    self.assertEqual(name, "source", "only the job that runs no repository code saves an entry")
+                if uses.startswith("actions/cache/restore"):
+                    self.assertTrue(step["with"]["key"].endswith("-" + this_run), f"{name}: {step['with']['key']}")
+                    self.assertNotIn("restore-keys", step["with"], name)
+                if uses.startswith("actions/setup-"):
+                    self.assertFalse([key for key in step.get("with", {}) if "cache" in key], f"{name}: {uses} caches")
+                self.assertNotIn(".nuget/packages", json.dumps(step.get("with", {})), f"{name}: the package folder travels")
 
     def test_a_full_artifact_quota_never_stops_a_published_train_from_promoting(self):
         steps = self.jobs["release"]["steps"]

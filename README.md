@@ -61,7 +61,7 @@ granted in one subscription, and a bundle pointing elsewhere is a mistake, not a
 ## `dotnet-release-train.yml`: one train for every package repository
 
 Builds, tests and publishes every package repository of a tenant in **one build job** (one runner, one `setup-dotnet`,
-one warm NuGet cache), between a trusted source job and a trusted release job that hold the tokens and run no
+no NuGet cache carried from an earlier run), between a trusted source job and a trusted release job that hold the tokens and run no
 repository code (see "Three jobs, one boundary" below). The order comes from the code, not from a list someone keeps: the
 train reads every `.csproj` in the manifest's repositories, and a `PackageReference` to a package that another
 manifest repository produces counts as an edge. Repositories are sorted on those edges, then the projects inside each
@@ -355,9 +355,10 @@ between them that waits for that run (meshNet's `await-deploy` does) and make `f
       packages-token: ${{ secrets.CI_PAT }}
 ```
 
-A manifest with frontends runs without the NuGet cache: the gates run untrusted npm code in the caller's cache scope,
-and anything they could plant there would be restored into the job that holds the tokens.
-The same holds for every other workflow in the caller repository. A gate can plant an entry under any key, including an
+No train uses a NuGet cache, with or without frontends: the build runs repository code and the gates run untrusted npm
+code, both in the caller's cache scope, and a package either could plant there would run its build targets in the next
+train. Every train restores its packages from the feeds.
+With frontends, the same holds for every other workflow in the caller repository. A gate can plant an entry under any key, including an
 exact key it can compute from the repository's project files, so a tenant with frontends runs no NuGet cache there at
 all: call `dotnet-validate.yml` with `nuget-cache: false`, and use no `actions/cache` (or `setup-*` `cache:` input)
 for packages in its own workflows. When a tenant removes its last frontend, delete every `nuget-*` cache entry in the
@@ -446,9 +447,9 @@ jobs:
 | `nuget-cache` | restore and save `~/.nuget/packages` through the Actions cache (exact key, never a prefix); default `true`. Pass `false` in a repository whose release train has frontends: their gates run untrusted npm code in its cache scope |
 | secret `packages-token` | `read:packages` on the org feed. Optional: the fallback is the workflow's own token, which reads an org package only when that package grants the calling repository access (package settings › Manage Actions access). Pass one (e.g. `secrets.MESHENT_CI_PAT`) when it does not |
 
-Both workflows cache `~/.nuget/packages` with `actions/cache`, keyed exactly on the project files, never restored by
-prefix; `dotnet-validate.yml` skips it with `nuget-cache: false` (see the release train's frontends). They deliberately do not
-use `setup-dotnet`'s `cache: true`, which needs `packages.lock.json`, and a lock file pins every `Version="*"` float
+`dotnet-validate.yml` caches `~/.nuget/packages` with `actions/cache`, keyed exactly on the project files, never restored
+by prefix, and skips it with `nuget-cache: false` (see the release train's frontends). The release train caches no
+packages. Neither uses `setup-dotnet`'s `cache: true`, which needs `packages.lock.json`, and a lock file pins every `Version="*"` float
 to whatever it resolved last time.
 
 ## `actions-budget-gate.yml` — observe the Actions allowance
