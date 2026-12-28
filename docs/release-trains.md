@@ -66,7 +66,7 @@ Matthew's rule as stated: merging to `release` does not trigger workflows, only 
 A reusable workflow here, `dotnet-release-train.yml`, called by one wrapper in the tenant's aggregator repo
 (meshNet for meshNet; Mira for Mira). **Dispatched, never scheduled** (owner, 2026-10-11, "Keep proposals"): each
 release is proposed, with its repositories and what ships, when its planned group of work is done or after four or more
-days of accumulated work, and it runs live only on the owner's yes. A hotfix train is the same dispatch. **One job**, so one runner, one `setup-dotnet`, one warm NuGet cache, no per-job rounding.
+days of accumulated work, and it runs live only on the owner's yes. A hotfix train is the same dispatch. **One job**, so one runner, one `setup-dotnet`, no per-job rounding.
 
 Inputs: a manifest of repositories and hosts (below), a token that can read every repo and write packages
 (`MESHENT_CI_PAT` already exists for this), and the dispatch-deploy secret for hosts.
@@ -394,15 +394,15 @@ PR's own merge ref, so the group is per PR. Two workflows must **not** cancel in
 workflows while they still exist (C32 part 3: a killed half-finished publish strands a mixed feed) and the train
 (same reason, one org-wide group, `cancel-in-progress: false`). Everything else can.
 
-**Caching.** A cold NuGet restore of a meshNet host is most of its one-minute build, and the train restores twenty repos
-in one job. Cache `~/.nuget/packages`:
+**Caching.** A cold NuGet restore of a meshNet host is most of its one-minute build. Cache `~/.nuget/packages` in the
+workflows that validate a repository, never in the train: its build runs repository code, and a cache would carry what
+that code wrote into the next train (coordinator:C204).
 
 ```yaml
 - uses: actions/cache@v4
   with:
     path: ~/.nuget/packages
     key: nuget-${{ runner.os }}-${{ hashFiles('**/*.csproj', '**/Directory.Build.*', '**/nuget.config') }}
-    restore-keys: nuget-${{ runner.os }}-
 ```
 
 Two .NET-specific points. First, `actions/setup-dotnet`'s own `cache: true` needs `packages.lock.json` files, and a
@@ -410,8 +410,8 @@ lock file **pins a `Version="*"` reference to whatever it resolved last time**: 
 unless `--force-evaluate` is passed. For repos that float (every meshNet consumer today) that silently defeats the
 float, so use `actions/cache` on the packages folder as above and no lock files until exact pins land (Phase 2).
 Second, GitHub bills a job rounded up to the minute, so a cache that turns a 50-second job into a 20-second one saves
-nothing on that job; it pays on the train (one long job, every repo) and on anything that runs over a minute. The
-cache is per repository (10 GB, entries dropped after 7 days unused), so a train that runs twice a week keeps it warm.
+nothing on that job; it pays on anything that runs over a minute. The cache is per repository (10 GB, entries dropped
+after 7 days unused).
 
 ## Rollout
 
