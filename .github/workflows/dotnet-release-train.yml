@@ -2140,10 +2140,20 @@ jobs:
               """When every frontend's gate passed in this run (TRAIN_GATES_RESULT): add each to the record on GATES_REF, so the
               live run after a green dry run does not gate the same commit again, and mark the commit in the frontend's own
               repository (GATED_REF). When one failed, the ones that ran lose the pass an earlier run recorded: which one
-              failed is not known here, and gating a commit again is the safe answer. A gate reused by this run is not in TRAIN_GATED_ROWS, so its 72 hours are not extended. A frontend
+              failed is not known here, and gating a commit again is the safe answer. Their marks go too, even when the
+              record cannot be written: the frontend's own CI skips its suite on a mark. A gate reused by this run is not in TRAIN_GATED_ROWS, so its 72 hours are not extended. A frontend
               taken at another ref (ref-overrides) is not recorded. Best effort: a warning when it cannot."""
               trusted_stage()
-              try:
+
+              def attempt(what, act):
+                  try:
+                      act()
+                      return True
+                  except Exception as error:  # the train's outcome does not hang on a record of its gates
+                      log(f"::warning::{what}: {redact(str(error) or type(error).__name__)}")
+                      return False
+
+              def record_gates():
                   record = trusted_record()
                   manifest = load_manifest(os.environ["TRAIN_MANIFEST"])
                   build, revision = record["build"], record["revision"]
@@ -2155,22 +2165,33 @@ jobs:
                   if not url or not gated:
                       return
                   new = {gate_key(front, sha): front["repo"] for front, sha in gated}
-                  with tempfile.TemporaryDirectory() as scratch:
-                      entries, parent = read_results(url, scratch, GATES_REF)
-                      entries = [e for key, e in usable_results(entries, build, revision).items() if key not in new]
-                      entries += [{"key": key, "repo": n, "build": build, "revision": revision,
-                                   "run": os.environ.get("GITHUB_RUN_ID", "")} for key, n in new.items() if passed]
-                      push_results(url, scratch, entries, parent, build, revision, GATES_REF)
-                  log(f"{'Recorded passed gates for' if passed else 'Dropped any earlier passed gate of'} {', '.join(new.values())}.")
-                  for front, sha in gated if passed else []:
+
+                  def keep():
                       with tempfile.TemporaryDirectory() as scratch:
-                          remote = remote_url(manifest["org"], front["repo"])
+                          entries, parent = read_results(url, scratch, GATES_REF)
+                          entries = [e for key, e in usable_results(entries, build, revision).items() if key not in new]
+                          entries += [{"key": key, "repo": n, "build": build, "revision": revision,
+                                       "run": os.environ.get("GITHUB_RUN_ID", "")} for key, n in new.items() if passed]
+                          push_results(url, scratch, entries, parent, build, revision, GATES_REF)
+                      log(f"{'Recorded passed gates for' if passed else 'Dropped any earlier passed gate of'} {', '.join(new.values())}.")
+
+                  def mark(front, sha):
+                      remote, ref = remote_url(manifest["org"], front["repo"]), f"{GATED_REF}{sha}"
+                      with tempfile.TemporaryDirectory() as scratch:
                           local_git(["init", "--quiet", "--bare", scratch])
-                          git(["fetch", "--quiet", "--depth=1", remote, sha], cwd=scratch)
-                          git(["push", "--quiet", remote, f"{sha}:{GATED_REF}{sha}"], cwd=scratch)
-              except Exception as error:  # the gates passed; the train's outcome does not hang on a record of it
-                  log(f"::warning::This run's gates were not fully recorded, so the same commit may be gated again: "
-                      f"{redact(str(error) or type(error).__name__)}")
+                          if passed:
+                              git(["fetch", "--quiet", "--depth=1", remote, sha], cwd=scratch)
+                              git(["push", "--quiet", remote, f"{sha}:{ref}"], cwd=scratch)
+                          elif git(["ls-remote", remote, ref], capture=True).strip():
+                              git(["push", "--quiet", remote, f":{ref}"], cwd=scratch)
+
+                  kept = attempt("This run's gates were not recorded, so " + ("the same commit is gated again" if passed else
+                                 "an earlier pass of the same commit may still be reused"), keep)
+                  for front, sha in gated if kept or not passed else []:
+                      attempt(f"{front['repo']}'s mark {GATED_REF}{sha} was not " + ("written, so its own CI runs its suite" if passed else
+                              "removed, so its own CI may still skip its suite: delete that ref by hand"), lambda: mark(front, sha))
+
+              attempt("This run's gates were not recorded", record_gates)
 
 
           def results_mac(entries):
@@ -3258,7 +3279,7 @@ jobs:
                                 (f" Hosts: {len(plan['hosts'])} considered, {len(plan.get('hosts_selected', []))} built and "
                                  f"tested against this train (never packed)." if plan.get("hosts") else "") +
                                 (f" Frontends: {len(plan['frontends'])} considered, {len(plan.get('frontends_selected', []))} "
-                                 f"gated in the frontend-gates job and promoted after the deploy." if plan.get("frontends") else "")]
+                                 f"gated in the frontend-gates job and promoted after the deploy. A gate an earlier run passed on the same commit is not run again." if plan.get("frontends") else "")]
               carried = {n: r["tests_from"]["run"] for n, r in plan["repos"].items() if r.get("tests") == "reused"}
               if carried:
                   runs = f"{server_url()}/{os.environ.get('GITHUB_REPOSITORY', '')}/actions/runs"

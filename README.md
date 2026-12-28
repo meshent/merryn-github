@@ -247,7 +247,10 @@ that record: it holds the repos token, runs only the train script, and takes not
 `source`'s output, whether all passed is GitHub's job result). If any gate failed, the ones that ran lose their earlier
 pass. For a gate that passed it also pushes `refs/train-gates/<sha>` to the frontend's repository, so that repository's own
 workflow can skip the same suite on the push that promotes that commit. Only someone who can already push to the
-repository can write that ref.
+repository can write that ref. A mark has no age: it stands for that one commit until a later run gates the commit again
+and fails, which removes it even when the record cannot be written. A mark says only that the manifest's gate passed, so
+a repository that skips its suite on one needs a gate at least as strict as that suite, a refusal of skipped tests
+included, before its marks are written.
 
 **Package ownership.** A package is published only from the repository that owns it: the one GitHub Packages links it
 to. A package the registry has never seen (its first train) or holds unlinked needs the caller's exact declaration in

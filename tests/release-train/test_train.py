@@ -1686,6 +1686,9 @@ class Frontends(Fixture):
         self.assertEqual(done.returncode, 0, done.stdout)
         return done.stdout
 
+    def marked(self, ref):
+        return subprocess.run(["git", "show-ref", "--verify", "--quiet", ref], cwd=self.bare("Web")).returncode == 0
+
     def rows(self):
         self.out.unlink(missing_ok=True)
         done = self.train("plan")
@@ -1709,6 +1712,7 @@ class Frontends(Fixture):
         self.feed_env.update(TRAIN_REUSE_TESTS="true", REPOS_TOKEN="secret", GITHUB_REPOSITORY="o/Lib")
         self.commit_to("Web", "release", {"src/index.html": "<p>v2</p>"})
         ran = json.dumps(self.rows())
+        mark = f"refs/train-gates/{self.rev('Web', 'release')}"
         self.recorded()
         self.assertEqual(self.rows(), [])
         for name, value in (("TRAIN_REUSE_TESTS", "false"), ("REPOS_TOKEN", "another"), ("TRAIN_GATE_RUNNER", "big"),
@@ -1721,12 +1725,31 @@ class Frontends(Fixture):
         self.manifest([{"repo": "Lib", "test": False}], frontends=[{"repo": "Web", "gate": [*self.GATE, "true"]}])
         self.assertEqual(len(self.rows()), 1)                                   # another gate
         self.manifest([{"repo": "Lib", "test": False}], frontends=[{"repo": "Web", "gate": self.GATE}])
+        self.assertTrue(self.marked(mark))
         self.assertIn("Dropped any earlier passed gate of Web", self.recorded("failure", ran))
         self.assertEqual(len(self.rows()), 1)                                   # it failed since
+        self.assertFalse(self.marked(mark))                                     # and Web's own CI must run its suite again
+        self.assertNotIn("::warning::", self.recorded("failure", ran))          # a mark already gone is fine
         self.recorded("success", ran)
         self.assertEqual(self.rows(), [])
+        self.assertTrue(self.marked(mark))
         sha = self.commit_to("Web", "release", {"src/index.html": "<p>v3</p>"})
         self.assertEqual([r["sha"] for r in self.rows()], [sha])                # another commit
+
+    def test_a_failed_gate_loses_its_mark_even_when_the_record_cannot_be_written(self):
+        self.feed_env.update(TRAIN_REUSE_TESTS="true", REPOS_TOKEN="secret", GITHUB_REPOSITORY="o/Lib")
+        sha = self.commit_to("Web", "release", {"src/index.html": "<p>v2</p>"})
+        ran = json.dumps(self.rows())
+        self.recorded()
+        self.assertTrue(self.marked(f"refs/train-gates/{sha}"))
+        hook = self.bare("Lib") / "hooks" / "pre-receive"
+        hook.parent.mkdir(exist_ok=True)
+        hook.write_text("#!/bin/sh\nexit 1\n")
+        hook.chmod(0o755)
+        self.assertIn("::warning::This run's gates were not recorded", self.recorded("failure", ran))
+        self.assertFalse(self.marked(f"refs/train-gates/{sha}"))
+        self.recorded("success", ran)                                           # and no mark without its record
+        self.assertFalse(self.marked(f"refs/train-gates/{sha}"))
 
     def test_a_gate_at_an_overridden_ref_is_not_recorded(self):
         self.feed_env.update(TRAIN_REUSE_TESTS="true", REPOS_TOKEN="secret", GITHUB_REPOSITORY="o/Lib")
