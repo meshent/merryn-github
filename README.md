@@ -240,6 +240,15 @@ carries over too: a result is the build job's word, as it always was for its own
 believed until the inputs change or the 72 hours pass. The summary names the run each reused result came from. `retest`
 runs every test and records the outcome.
 
+A frontend's gate is carried the same way, on `refs/train-tests/gates`: when it passed on the same commit, with the same
+manifest entry, train script, runner label and default Node version, at most 72 hours ago, `source` leaves it out of the
+matrix and the frontend still rides. So the live run after a green dry run waits for no gate. The `record-gates` job writes
+that record: it holds the repos token, runs only the train script, and takes nothing a gate job wrote (which gates ran is
+`source`'s output, whether all passed is GitHub's job result). If any gate failed, the ones that ran lose their earlier
+pass. For a gate that passed it also pushes `refs/train-gates/<sha>` to the frontend's repository, so that repository's own
+workflow can skip the same suite on the push that promotes that commit. Only someone who can already push to the
+repository can write that ref.
+
 **Package ownership.** A package is published only from the repository that owns it: the one GitHub Packages links it
 to. A package the registry has never seen (its first train) or holds unlinked needs the caller's exact declaration in
 the manifest, `"package-owners": { "<package id>": "<repo>" }`; a declaration never overrides a registry link.
@@ -322,7 +331,9 @@ plan, as a repository does.
 
 A `frontends` entry is a name, or an object with `repo` plus `gate`: the commands its own CI runs, in order, each
 through `bash` in the frontend's tree (so `test/*.test.mjs` expands). The default gate is `npm ci`, `npm test`,
-`npm run build`. A frontend is a static web client that deploys on a push to its own `main`: it has no `.csproj` the
+`npm run build`. `shards` (default 1, at most 20) splits a slow gate over that many runners at once: each runs the whole
+gate with `GATE_SHARD` set to its part, `1/4` to `4/4`, and at least one command must use it (Node's test runner takes it
+as `--test-shard=$GATE_SHARD`). All parts must pass. A frontend is a static web client that deploys on a push to its own `main`: it has no `.csproj` the
 train reads, so it never owns or consumes a package. It is in the train when its ref has commits `main` lacks. While
 `main` has commits the ref lacks (a hand promotion through a merge PR leaves one: merge `main` into the ref once) the
 train leaves the frontend out with a warning, dry run or live, and everything else still ships: a frontend publishes

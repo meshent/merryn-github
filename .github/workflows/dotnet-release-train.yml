@@ -188,7 +188,7 @@ on:
         value: ${{ jobs.release.outputs.published-packages }}
       frontends-ready:
         description: "repo=sha entries, comma-separated: the manifest's frontends this live train selected, set only when every one's gate passed in the frontend-gates job and the train promoted every repository and host it selected (empty on a dry run, when none rode, when a gate failed, or when anything stranded). The caller promotes them after its deploy by calling this workflow again with promote-only set to this and version to the train version"
-        value: ${{ jobs.frontend-gates.result == 'success' && jobs.release.outputs.frontends-promotable || '' }}
+        value: ${{ (jobs.frontend-gates.result == 'success' || (jobs.frontend-gates.result == 'skipped' && jobs.source.outputs.frontends-matrix == '[]')) && jobs.release.outputs.frontends-promotable || '' }}
 
 permissions:
   contents: read
@@ -444,6 +444,10 @@ jobs:
             record-tests  (release job, with TRAIN_REUSE_TESTS) add the repositories whose tests passed in this run to the
                       record on RESULTS_REF; source hands that record to the build, which skips tests that already
                       passed on the same inputs, and verify checks each one it skipped
+
+            record-gates  (a trusted job after the gates, with TRAIN_REUSE_TESTS) the same for the frontends' gates, on
+                      GATES_REF, plus refs/train-gates/<sha> in the frontend's repository; source leaves a gate that
+                      already passed on the same commit out of the matrix
 
             promote-only  (instead of plan..promote) finish a stranded promotion: TRAIN_VERSION names an already-published
                       train, TRAIN_PROMOTE lists repo=sha; every sha must be on TRAIN_REF (or main) with main its ancestor
@@ -854,10 +858,17 @@ jobs:
                   gate = front.get("gate", DEFAULT_FRONTEND_GATE)
                   if not (isinstance(gate, list) and gate and all(isinstance(c, str) and c.strip() for c in gate)):
                       raise TrainError(f"{front['repo']}: a frontend's gate is a non-empty list of commands")
+                  shards = front.get("shards", 1)
+                  if type(shards) is not int or not 1 <= shards <= 20:
+                      raise TrainError(f"{front['repo']}: a frontend's shards is a whole number from 1 to 20")
+                  if shards > 1 and not any("GATE_SHARD" in c for c in gate):
+                      raise TrainError(f"{front['repo']}: with shards, a gate command must take its part from $GATE_SHARD (for "
+                                       f"node: --test-shard=$GATE_SHARD); without it every shard would run the whole gate")
                   # A frontend (a static web client) is neither packed nor built with dotnet. Its gate never runs in a job
                   # that holds a token: the source job archives the frontend at its sha and the frontend-gates job runs the
                   # gate with no secret and no permission. The caller promotes it only after its deploy (frontends-ready).
-                  frontends.append({"repo": front["repo"], "frontend": True, "gate": list(gate), "test": False})
+                  frontends.append({"repo": front["repo"], "frontend": True, "gate": list(gate), "shards": shards,
+                                    "test": False})
               every += [f["repo"] for f in frontends]
               if len(set(n.lower() for n in every)) != len(every):
                   raise TrainError(f"{path}: a frontend is listed twice, or also as a repo or a host")
@@ -1587,25 +1598,33 @@ jobs:
                       (is_ancestor(dest, main, sha) or only_train_commits(dest, sha, main)))
 
 
-          def archive_frontends(manifest, record, repositories):
+          def archive_frontends(manifest, record, repositories, passed=None):
               """The frontend-gates job's input, made by the trusted source stage: each riding frontend's tree at the sha the
               source stage resolved, as a tar under FRONTENDS (handed over in one cache entry), and one matrix row per frontend
-              with that tar's SHA-256, which the gate job checks before it extracts anything. The gate job gets the source
+              (one per shard, each on a runner of its own, when its manifest entry names shards) with that tar's SHA-256, which the gate job checks before it extracts anything. The gate job gets the source
               this way, not by cloning: it holds no token, so nothing the gate runs (the repository's scripts, every npm
               dependency's install script) can reach one; and the digest comes from this stage's job outputs, so another
-              job replacing the archive cannot change what is gated. Returns the rows; record["frontends"] names them."""
-              rows = []
+              job replacing the archive cannot change what is gated. Returns the rows; record["frontends"] names every riding
+              frontend, also one whose whole gate an earlier run passed on this very commit (passed: {gate_key: entry}),
+              which gets no row."""
+              rows, riding = [], []
               FRONTENDS.mkdir(parents=True, exist_ok=True)
               for front in manifest["frontends"]:
                   name = front["repo"]
                   entry, dest = record["repos"][name], repositories[name]
                   if not frontend_rides(dest, entry["sha"], entry["main"]):
                       continue
+                  riding.append({"repo": name, "sha": entry["sha"]})
+                  earlier = (passed or {}).get(gate_key(front, entry["sha"]))
+                  if earlier:
+                      log(f"{name}: gate not run again, it passed on {entry['sha'][:12]} in run {earlier['run']}")
+                      continue
                   tar = FRONTENDS / f"{name}.tar"
                   local_git(["archive", "--format=tar", "-o", tar, entry["sha"]], cwd=dest)
-                  rows.append({"repo": name, "sha": entry["sha"], "gate": front["gate"],
-                               "digest": sha256_of(tar)})
-              record["frontends"] = [{"repo": row["repo"], "sha": row["sha"]} for row in rows]
+                  digest = sha256_of(tar)
+                  rows += [{"repo": name, "sha": entry["sha"], "gate": front["gate"], "digest": digest,
+                            "shard": f"{n}/{front['shards']}"} for n in range(1, front["shards"] + 1)]
+              record["frontends"] = riding
               return rows
 
 
@@ -1902,7 +1921,7 @@ jobs:
                   if promote:
                       record["at"] = promote_only_points(manifest, version, targets, repositories, record)
                   else:
-                      rows = archive_frontends(manifest, record, repositories)
+                      rows = archive_frontends(manifest, record, repositories, passed_gates(manifest, record))
               (HANDOFF / "manifest.json").write_text(Path(os.environ["TRAIN_MANIFEST"]).read_text())
               (HANDOFF / "source.json").write_text(json.dumps(record, indent=2))
               url = results_url(manifest) if reuse_tests() and not promote else None
@@ -2039,6 +2058,12 @@ jobs:
           # pushed there does not verify, so it is ignored. verify checks every reused result against it again.
 
           RESULTS_REF, RESULTS_FILE = "refs/train-tests/results", "results.json"
+          # The frontends' passed gates, in the same form and under the same MAC, on a ref of their own: the gates' record is
+          # written by a job that runs beside the release job, and two writers of one ref would refuse each other.
+          GATES_REF = "refs/train-tests/gates"
+          # In a frontend's own repository, at a commit whose whole gate passed: refs/train-gates/<sha>. Its workflow may read it
+          # to skip the same suite on the push that promotes that commit.
+          GATED_REF = "refs/train-gates/"
           # A result older than this is not used: what a key cannot see (a floating third-party package, the calendar) drifts.
           RESULTS_KEEP = timedelta(hours=72)
 
@@ -2089,6 +2114,65 @@ jobs:
               return hashlib.sha256(json.dumps(inputs, sort_keys=True).encode("utf-8")).hexdigest()
 
 
+          def gate_key(front, sha):
+              """The SHA-256 of what decides whether a frontend's gate passes: this script, the runner label and default Node
+              version, its manifest entry, and its commit (which fixes its own .nvmrc and lock file)."""
+              import hashlib
+              inputs = {"script": sha256_of(__file__), "runner": os.environ.get("TRAIN_GATE_RUNNER", ""),
+                        "node": os.environ.get("TRAIN_GATE_NODE", ""), "entry": front, "sha": sha}
+              return hashlib.sha256(("frontend gate\n" + json.dumps(inputs, sort_keys=True)).encode("utf-8")).hexdigest()
+
+
+          def passed_gates(manifest, record):
+              """{gate_key: entry} of the gates earlier runs passed, or {}: none asked for, none readable (then every gate runs)."""
+              url = results_url(manifest) if reuse_tests() and manifest["frontends"] else None
+              if not url:
+                  return {}
+              try:
+                  with tempfile.TemporaryDirectory() as scratch:
+                      return usable_results(read_results(url, scratch, GATES_REF)[0], record["build"], record["revision"])
+              except TrainError as error:
+                  log(f"::warning::Earlier gate results could not be read, so every gate runs: {redact(str(error))}")
+                  return {}
+
+
+          def cmd_record_gates():
+              """When every frontend's gate passed in this run (TRAIN_GATES_RESULT): add each to the record on GATES_REF, so the
+              live run after a green dry run does not gate the same commit again, and mark the commit in the frontend's own
+              repository (GATED_REF). When one failed, the ones that ran lose the pass an earlier run recorded: which one
+              failed is not known here, and gating a commit again is the safe answer. A gate reused by this run is not in TRAIN_GATED_ROWS, so its 72 hours are not extended. A frontend
+              taken at another ref (ref-overrides) is not recorded. Best effort: a warning when it cannot."""
+              trusted_stage()
+              try:
+                  record = trusted_record()
+                  manifest = load_manifest(os.environ["TRAIN_MANIFEST"])
+                  build, revision = record["build"], record["revision"]
+                  passed = os.environ.get("TRAIN_GATES_RESULT") == "success"
+                  ran = {row["repo"] for row in json.loads(os.environ["TRAIN_GATED_ROWS"])}
+                  gated = [(front, record["repos"][front["repo"]]["sha"]) for front in manifest["frontends"]
+                           if front["repo"] in ran and record["repos"][front["repo"]]["ref"] == record["ref"]]
+                  url = results_url(manifest)
+                  if not url or not gated:
+                      return
+                  new = {gate_key(front, sha): front["repo"] for front, sha in gated}
+                  with tempfile.TemporaryDirectory() as scratch:
+                      entries, parent = read_results(url, scratch, GATES_REF)
+                      entries = [e for key, e in usable_results(entries, build, revision).items() if key not in new]
+                      entries += [{"key": key, "repo": n, "build": build, "revision": revision,
+                                   "run": os.environ.get("GITHUB_RUN_ID", "")} for key, n in new.items() if passed]
+                      push_results(url, scratch, entries, parent, build, revision, GATES_REF)
+                  log(f"{'Recorded passed gates for' if passed else 'Dropped any earlier passed gate of'} {', '.join(new.values())}.")
+                  for front, sha in gated if passed else []:
+                      with tempfile.TemporaryDirectory() as scratch:
+                          remote = remote_url(manifest["org"], front["repo"])
+                          local_git(["init", "--quiet", "--bare", scratch])
+                          git(["fetch", "--quiet", "--depth=1", remote, sha], cwd=scratch)
+                          git(["push", "--quiet", remote, f"{sha}:{GATED_REF}{sha}"], cwd=scratch)
+              except Exception as error:  # the gates passed; the train's outcome does not hang on a record of it
+                  log(f"::warning::This run's gates were not fully recorded, so the same commit may be gated again: "
+                      f"{redact(str(error) or type(error).__name__)}")
+
+
           def results_mac(entries):
               import hashlib
               import hmac
@@ -2108,14 +2192,14 @@ jobs:
               return remote_url(manifest["org"], name)
 
 
-          def read_results(url, dest):
+          def read_results(url, dest, ref=RESULTS_REF):
               """(entries, commit) of the record, fetched into dest, a new repository of this stage's own: ([], None) when there
               is none, and no entries when its MAC is not this token's."""
               import hmac
               local_git(["init", "--quiet", dest])
-              if not git(["ls-remote", url, RESULTS_REF], capture=True).strip():
+              if not git(["ls-remote", url, ref], capture=True).strip():
                   return [], None
-              git(["fetch", "--quiet", "--depth=1", url, RESULTS_REF], cwd=dest)
+              git(["fetch", "--quiet", "--depth=1", url, ref], cwd=dest)
               commit = local_git(["rev-parse", "FETCH_HEAD"], cwd=dest, capture=True).strip()
               try:
                   stored = json.loads(local_git(["show", f"FETCH_HEAD:{RESULTS_FILE}"], cwd=dest, capture=True))
@@ -2126,6 +2210,17 @@ jobs:
                   log("::warning::The record of earlier test results was not written with this token; it is ignored.")
                   return [], commit
               return entries, commit
+
+
+          def push_results(url, scratch, entries, parent, build, revision, ref=RESULTS_REF):
+              """Write the entries, with their MAC, on top of parent (what read_results found) and push them to ref."""
+              if parent:
+                  local_git(["reset", "--quiet", "--soft", parent], cwd=scratch)
+              (Path(scratch) / RESULTS_FILE).write_text(json.dumps({"entries": entries, "mac": results_mac(entries)}, indent=1))
+              local_git(["add", RESULTS_FILE], cwd=scratch)
+              train_commit(scratch, ["commit", "-q", "--allow-empty", "-m", f"[train {build}.{revision}] test results"],
+                           f"0.0.{build}.{revision}")
+              git(["push", "--quiet", url, f"HEAD:{ref}"], cwd=scratch)
 
 
           def usable_results(entries, build, revision):
@@ -2165,13 +2260,7 @@ jobs:
                       entries = [e for key, e in usable_results(entries, build, revision).items() if key not in gone]
                       entries += [{"key": key, "repo": n, "build": build, "revision": revision,
                                    "run": os.environ.get("GITHUB_RUN_ID", "")} for key, n in new.items()]
-                      if parent:
-                          local_git(["reset", "--quiet", "--soft", parent], cwd=scratch)
-                      (Path(scratch) / RESULTS_FILE).write_text(json.dumps({"entries": entries, "mac": results_mac(entries)}, indent=1))
-                      local_git(["add", RESULTS_FILE], cwd=scratch)
-                      train_commit(scratch, ["commit", "-q", "--allow-empty", "-m", f"[train {build}.{revision}] test results"],
-                                   f"0.0.{build}.{revision}")
-                      git(["push", "--quiet", url, f"HEAD:{RESULTS_REF}"], cwd=scratch)
+                      push_results(url, scratch, entries, parent, build, revision)
                   log(f"Recorded passed tests for {', '.join(passed) or 'none'}" +
                       (f"; dropped any earlier pass of {', '.join(failed)}, which failed." if failed else "."))
               except Exception as error:  # the build's plan is data and may hold anything; the train's outcome does not hang on this
@@ -3369,6 +3458,7 @@ jobs:
           COMMANDS = {"split": cmd_split, "source": cmd_source, "seal-handoff": cmd_seal_handoff,
                       "unseal-handoff": cmd_unseal_handoff, "plan": cmd_plan, "build": cmd_build, "discover": cmd_discover,
                       "seal-build": cmd_seal_build, "intake": cmd_intake, "record-tests": cmd_record_tests,
+                      "record-gates": cmd_record_gates,
                       "verify": cmd_verify, "publish": cmd_publish,
                       "promote": cmd_promote, "promote-only": cmd_promote_only, "summary": cmd_summary, "record": cmd_record}
 
@@ -3491,6 +3581,8 @@ jobs:
       TRAIN_REUSE_TESTS: ${{ inputs.reuse-tests && !inputs.retest }}
       TRAIN_PROMOTE: ${{ inputs.promote-only }}
       TRAIN_VERSION: ${{ inputs.version }}
+      TRAIN_GATE_RUNNER: ${{ inputs.control-runner }}
+      TRAIN_GATE_NODE: ${{ inputs.node-version }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -3686,8 +3778,11 @@ jobs:
       fail-fast: false
       matrix:
         frontend: ${{ fromJSON(needs.source.outputs.frontends-matrix) }}
-    name: gate ${{ matrix.frontend.repo }}
+    # A frontend with `shards` in the manifest gets that many rows: each runs the whole gate with GATE_SHARD naming its part
+    # of the tests, and the job (every row) must pass.
+    name: gate ${{ matrix.frontend.repo }}${{ matrix.frontend.shard != '1/1' && format(' ({0})', matrix.frontend.shard) || '' }}
     env:
+      GATE_SHARD: ${{ matrix.frontend.shard }}
       FRONTEND_REPO: ${{ matrix.frontend.repo }}
       FRONTEND_SHA: ${{ matrix.frontend.sha }}
       FRONTEND_DIGEST: ${{ matrix.frontend.digest }}
@@ -3748,17 +3843,54 @@ jobs:
                   with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as f:
                       f.write(line + "\n")
 
-          print(f"{repo} at {sha[:12]}: {len(gate)} gate command(s)", flush=True)
+          shard = os.environ["GATE_SHARD"]
+          part = "" if shard == "1/1" else f" (part {shard})"
+          print(f"{repo} at {sha[:12]}{part}: {len(gate)} gate command(s)", flush=True)
           for command in gate:
               print(f"$ {command}", flush=True)
               done = subprocess.run(["bash", "-euo", "pipefail", "-c", command], cwd=tree)
               if done.returncode != 0:
                   print(f"::error::{repo}: gate command failed ({done.returncode}): {command}", flush=True)
-                  summary(f"- ❌ Frontend {repo} at `{sha[:12]}`: gate failed at `{command}`. No frontend is promoted by this train.")
+                  summary(f"- ❌ Frontend {repo} at `{sha[:12]}`{part}: gate failed at `{command}`. No frontend is promoted by this train.")
                   sys.exit(1)
           print(f"{repo}: gate passed at {sha[:12]}", flush=True)
-          summary(f"- ✅ Frontend {repo} at `{sha[:12]}`: gate passed ({len(gate)} command(s)).")
+          summary(f"- ✅ Frontend {repo} at `{sha[:12]}`{part}: gate passed ({len(gate)} command(s)).")
           GATE_PY
+
+  # The gates' own record (with reuse-tests), written by the trusted script on a fresh runner that runs no repository's code: the
+  # gate jobs hold no token. The live run after a green dry run then does not gate the same commit a second time, and the
+  # frontend's repository can see (refs/train-gates/<sha>) that this commit passed. Best effort; nothing needs this job.
+  record-gates:
+    needs: [source, frontend-gates]
+    if: ${{ !cancelled() && inputs.reuse-tests && inputs.promote-only == '' && (needs.frontend-gates.result == 'success' || needs.frontend-gates.result == 'failure') }}
+    runs-on: ${{ inputs.control-runner }}
+    continue-on-error: true
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    env:
+      TRAIN_WORK: ${{ github.workspace }}/_train
+      TRAIN_MANIFEST: caller/${{ inputs.manifest }}
+      TRAIN_EXPECTED_ORG: ${{ github.repository_owner }}
+      TRAIN_SOURCE_RECORD: ${{ needs.source.outputs.record }}
+      TRAIN_GATED_ROWS: ${{ needs.source.outputs.frontends-matrix }}
+      TRAIN_GATES_RESULT: ${{ needs.frontend-gates.result }}
+      TRAIN_GATE_RUNNER: ${{ inputs.control-runner }}
+      TRAIN_GATE_NODE: ${{ inputs.node-version }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: caller
+          sparse-checkout: ${{ inputs.manifest }}
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+
+      - *train-script
+
+      - name: Record the frontends' gates, for the next run
+        env:
+          REPOS_TOKEN: ${{ secrets.repos-token }}
+        run: python3 "$RUNNER_TEMP/train.py" record-gates
 
   # The train manager: the run's outcome on the train in Merryn (best effort; the holder can always record it with
   # record_train_run). Only for a run Merryn verified, and not for the caller's promote-only follow-up call.
@@ -3777,7 +3909,7 @@ jobs:
       - name: Report the run to Merryn
         env:
           TRAIN_RELEASE: ${{ needs.release.outputs.merryn-release }}
-          FRONTEND_GATES: ${{ needs.frontend-gates.result }}
+          FRONTEND_GATES: ${{ (needs.frontend-gates.result == 'skipped' && needs.source.outputs.frontends-matrix == '[]') && 'success' || needs.frontend-gates.result }}
         run: |
           cat > "$RUNNER_TEMP/merryn_report.py" <<'MERRYN_REPORT_PY'
           """The run's outcome on the train in Merryn, and on a live success what it shipped, so Merryn records the release:
