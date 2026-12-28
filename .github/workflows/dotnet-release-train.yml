@@ -45,6 +45,9 @@
 #            host that does not depend on the one that failed is still built and tested, and the step then fails naming
 #            every failure, so one run reports all of them. A host is in the train when its ref has commits main lacks
 #            or a package it references is in the train.
+#            Several repositories run at once on a runner with eight CPUs or more (build-jobs): what depends on a
+#            repository then waits for its packages, not for its tests, and a host for every repository's packages. A
+#            repository that fails beside one it needs is reported as blocked by it, as when they run one by one.
 #   publish  only when every selected repository built and passed: pushes each package, in order, --skip-duplicate.
 #   promote  per repository: pushes the train's pin commit to `ref` when that still fast-forwards (when a lane merged
 #            into `ref` while the train ran, `ref` keeps the lane's work and the next plan reconciles), fast-forwards main
@@ -136,6 +139,10 @@ on:
         description: The runner label the train job runs on. The host test suites are CPU-bound, so a larger runner shortens the train roughly in proportion to its cores
         type: string
         default: ubuntu-latest
+      build-jobs:
+        description: "How many repositories the train job builds and tests at once; 0 is one for every four CPUs of its runner (so one after another on a runner with fewer than eight)"
+        type: number
+        default: 0
       control-runner:
         description: "The runner label every other job runs on: merryn-gate, source, release, frontend-gates and merryn-report. Source and release hold the repos and packages tokens and must start on a FRESH machine that no repository's code has touched (coordinator:C155), so name only an ephemeral runner here: GitHub-hosted, or a self-hosted runner that gives every job a new container or VM (for example a Container Apps job runner)"
         type: string
@@ -392,6 +399,7 @@ jobs:
       TRAIN_REF_OVERRIDES: ${{ inputs.ref-overrides }}
       TRAIN_SPLIT: ${{ inputs.split }}
       TRAIN_DRY_RUN: ${{ inputs.dry-run }}
+      TRAIN_BUILD_JOBS: ${{ inputs.build-jobs }}
       TRAIN_REUSE_TESTS: ${{ inputs.reuse-tests && !inputs.retest }}
     steps:
       - uses: actions/setup-dotnet@v4
@@ -431,7 +439,8 @@ jobs:
                       (without the source-graph switch, from an untouched copy) into the local feed, check every package
                       carries its evaluated train version and every in-train dependency in its nuspec names its own, then
                       run its test gate from source; then each selected host (hosts last): the same pins, its build
-                      and test targets against the local feed, nothing packed
+                      and test targets against the local feed, nothing packed. TRAIN_BUILD_JOBS repositories at once (0:
+                      one for every four CPUs); above one, tests run beside what depends on them
             publish   push every package to the org feed in the same order (only reached when build passed everywhere)
             promote   per selected repo, then per selected host: the pin commit onto TRAIN_REF when that still
                       fast-forwards (else a warning; the next plan reconciles), main fast-forwarded to what was built, tag
@@ -455,7 +464,7 @@ jobs:
 
           Environment: TRAIN_WORK, TRAIN_MANIFEST, TRAIN_REF, TRAIN_REF_OVERRIDES, TRAIN_SPLIT, TRAIN_DRY_RUN, TRAIN_VERSION, TRAIN_PROMOTE, TRAIN_FEED,
           TRAIN_HANDOFF, TRAIN_FRONTENDS, TRAIN_SOURCE_RECORD, TRAIN_EXPECTED_ORG, TRAIN_ARCHIVE, TRAIN_ARCHIVE_DIGEST,
-          TRAIN_PACKAGE_OWNERS (a local registry map), TRAIN_REUSE_TESTS, TRAIN_RUNNER, REPOS_TOKEN, PACKAGES_TOKEN, MERRYN_URL, MERRYN_TOKEN;
+          TRAIN_PACKAGE_OWNERS (a local registry map), TRAIN_REUSE_TESTS, TRAIN_RUNNER, TRAIN_BUILD_JOBS, REPOS_TOKEN, PACKAGES_TOKEN, MERRYN_URL, MERRYN_TOKEN;
           GITHUB_STEP_SUMMARY, GITHUB_OUTPUT, GITHUB_SERVER_URL and GITHUB_API_URL as Actions sets them.
           """
           import io
@@ -471,8 +480,10 @@ jobs:
           import urllib.error
           import urllib.request
           import xml.etree.ElementTree as ET
+          import time
           import zipfile
           from base64 import b64encode
+          from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
           from datetime import datetime, timedelta, timezone
           from pathlib import Path
 
@@ -520,8 +531,17 @@ jobs:
                   self.failures = list(failures)
 
 
+          # Whose work this thread does, when the build works on several repositories at once: each of its lines then starts with
+          # the repository's name, because their output is mixed.
+          LANE = threading.local()
+
+
+          def lane():
+              return getattr(LANE, "prefix", "")
+
+
           def log(message):
-              print(message, flush=True)
+              print("\n".join(lane() + line for line in str(message).split("\n")) if lane() else message, flush=True)
 
 
           def basic_auth(token):
@@ -653,13 +673,13 @@ jobs:
 
           def run_reported(args, cwd=None, env=None):
               """run() for a build or test command: its output goes to the log as it comes, and a failure carries what it named."""
-              shown, reader = announce(args), FailureReader()
+              shown, reader, prefix = announce(args), FailureReader(), lane()
               process = subprocess.Popen([str(a) for a in args], cwd=cwd, env=env, text=True, encoding="utf-8", errors="replace",
                                          stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
 
               def copy():
                   for line in process.stdout:
-                      sys.stdout.write(line)
+                      sys.stdout.write(prefix + line)
                       sys.stdout.flush()
                       reader.feed(line)
 
@@ -2814,7 +2834,7 @@ jobs:
                       "packages": [], "promoted": [], "stranded": [], "release_behind": [], "release_refused": []}
               PLAN.write_text(json.dumps(plan, indent=2))
 
-              log(f"\nRunner: {os.cpu_count()} CPU(s).")
+              log(f"\nRunner: {cores()} CPU(s).")
               log(f"\nTrain {version} ({'dry run' if dry_run else 'live'}), ref {ref}" +
                   (" with overrides " + ", ".join(f"{n}={r}" for n, r in sorted(overrides.items())) if overrides else ""))
               log(f"Repository order: {' -> '.join(repo_order)}" + (f", then hosts {', '.join(hosts)}" if hosts else "") +
@@ -2835,50 +2855,146 @@ jobs:
                   log("Nothing changed since the last train; nothing to build.")
 
 
+          def cores():
+              """The CPUs this job may use. A container's quota (cgroup v2, then v1) counts: os.cpu_count() names the host's."""
+              allowed = os.cpu_count() or 1
+              try:
+                  quota, period = Path("/sys/fs/cgroup/cpu.max").read_text().split()[:2]
+              except (OSError, ValueError):
+                  try:
+                      quota, period = (Path(f"/sys/fs/cgroup/cpu/cpu.cfs_{n}_us").read_text().strip() for n in ("quota", "period"))
+                  except OSError:
+                      return allowed
+              if not (quota.isdigit() and period.isdigit() and int(period)):  # "max", or -1: no quota
+                  return allowed
+              return max(1, min(allowed, int(quota) // int(period)))
+
+
+          def build_jobs():
+              """How many repositories the build works on at once: TRAIN_BUILD_JOBS, else one for every four CPUs. One keeps a small
+              runner exactly as it was, one repository after another."""
+              asked = os.environ.get("TRAIN_BUILD_JOBS", "").strip()
+              if asked in ("", "0"):
+                  return max(1, cores() // 4)
+              if not asked.isdigit():
+                  raise TrainError(f"build-jobs takes a whole number, not {asked!r}")
+              return int(asked)
+
+
           def cmd_build():
               plan = json.loads(PLAN.read_text())
               train_ids = set(plan["train_ids"])
               version, env = plan["version"], dotnet_env()
               PACK.mkdir(exist_ok=True)
               carry_results(plan)
-              packages = []
               # One run reports every failure: a repository or host that fails does not stop the ones that do not depend on
               # it. `failed` maps a name to what failed; `blocked` maps a name to the failed or blocked repositories it needs.
               # The step still fails when either is non-empty, so nothing is published.
+              # Frontends are not built here: their gate runs in the frontend-gates job, with no secret (archive_frontends).
+              names = plan["selected"] + plan.get("hosts_selected", [])
               owner = {project["id"]: name for name in plan["repo_order"] for project in plan["repos"][name]["projects"]}
-              failed, blocked, failures = {}, {}, []
+              needs = {name: ({owner[p] for p in plan["repos"][name].get("consumes", []) if p in owner}
+                              if plan["repos"][name].get("host") else set(plan["repo_edges"].get(name, []))) for name in names}
+              jobs = build_jobs()
+              log(f"Building {jobs} repositor{'y' if jobs == 1 else 'ies'} at a time on {cores()} CPU(s).")
+
+              # A repository is two pieces of work: its packages, then its tests. What depends on it waits for the packages only.
               # Hosts come last: they consume packages and produce none, so every package they could restore from this train
               # is in the local feed by then. Their exact pins resolve exactly as a package's do (the train version for an
               # in-train package, else newest(published, carry)), they are built and tested, never packed, and a failure here
-              # fails the train before anything is published.
-              # Frontends are not built here: their gate runs in the frontend-gates job, with no secret (archive_frontends).
-              for name in plan["selected"] + plan.get("hosts_selected", []):
-                  repo = plan["repos"][name]
-                  needs = ({owner[p] for p in repo.get("consumes", []) if p in owner} if repo.get("host")
-                           else set(plan["repo_edges"].get(name, [])))
-                  broken = sorted(n for n in needs if n in failed or n in blocked)
-                  if broken:
-                      blocked[name] = broken
-                      log(f"{name}: not built, it needs {', '.join(broken)}")
-                      continue
-                  log(f"::group::{name}")
-                  try:
-                      packages += build_repo(plan, name, repo, train_ids, version, env)
-                  except TrainError as error:
-                      log("::endgroup::")
-                      failed[name] = str(error)
-                      failures += repo_failures(name, error)
-                      log(f"::error::{name}: {redact(str(error))}")
-              # publish reads this list, so it stays empty unless every repository and host passed.
-              plan["packages"] = [] if failed else packages
+              # fails the train before anything is published. Each is one piece of work, build and tests together.
+              def packages_of(name):
+                  return build_repo(plan, name, plan["repos"][name], train_ids, version, env)
+
+              def tests_of(name):
+                  test_repo(name, plan["repos"][name], env)
+                  return []
+
+              packages = {}
+              failed, blocked, errors = run_build(names, [n for n in names if plan["repos"][n].get("host")], needs, jobs,
+                                                  packages_of, tests_of, packages)
+              failures = [f for name in failed for f in repo_failures(name, errors[name])]
+              # publish reads this list, so it stays empty unless every repository and host passed. In train order, whatever
+              # finished first: publish pushes in this order.
+              plan["packages"] = [] if failed else [p for name in names for p in packages.get(name, [])]
               plan["failed"], plan["blocked"] = failed, blocked
               PLAN.write_text(json.dumps(plan, indent=2))
               if failed:
                   # Data for the merryn-report job, which checks it again: this job ran the repositories' code.
                   output("failures", failures_output(failures))
                   raise TrainError(f"{len(failed)} failed: {', '.join(failed)}" +
-                                   (f"; not built because of them: {', '.join(blocked)}" if blocked else "") +
+                                   (f"; held back because of them: {', '.join(blocked)}" if blocked else "") +
                                    ". Nothing is published.")
+
+
+          def run_build(names, hosts, needs, jobs, packages_of, tests_of, packages):
+              """Run every repository's two pieces of work, at most `jobs` at once, and return (failed, blocked, errors), in the
+              order of `names`. With one job, each repository is finished, tests included, before the next one starts. With more,
+              packages go first, since others wait for them, then hosts, which have the longest tests, then the packages' tests."""
+              order = {name: i for i, name in enumerate(names)}
+              waiting = {(name, "packages") for name in names}
+              done, errors, running = set(), {}, {}
+
+              def broken(name):
+                  """What `name` needs, directly or through others, that failed; as the names it needs directly."""
+                  def bad(n, seen=()):
+                      return n in errors or any(bad(m, (*seen, n)) for m in needs.get(n, ()) if m not in seen)
+                  return sorted(n for n in needs[name] if bad(n))
+
+              def ready(name, step):
+                  if step == "tests":
+                      return True  # queued once its packages are built
+                  if name in hosts:
+                      return not any(n not in hosts and n not in done for n in names)
+                  return all(n in done for n in needs[name] if n in order)
+
+              def rank(work):
+                  name, step = work
+                  return (0 if jobs == 1 else 2 if step == "tests" else 1 if name in hosts else 0, order[name])
+
+              def work(name, step):
+                  started, title = time.monotonic(), name if step == "packages" else f"{name} (tests)"
+                  LANE.prefix = "" if jobs == 1 else f"[{name}] "
+                  log(f"::group::{title}" if jobs == 1 else f"started: {title}")
+                  try:
+                      return (packages_of if step == "packages" else tests_of)(name)
+                  finally:
+                      if jobs == 1:
+                          log("::endgroup::")
+                      log(f"{title}: {time.monotonic() - started:.0f} s")
+                      LANE.prefix = ""
+
+              with ThreadPoolExecutor(jobs) as pool:
+                  while waiting or running:
+                      start = next((w for w in sorted(waiting, key=rank) if ready(*w)), None) if len(running) < jobs else None
+                      if start:
+                          waiting.discard(start)
+                          name, step = start
+                          if found := broken(name):
+                              log(f"{name}: not {'built' if step == 'packages' else 'tested'}, it needs {', '.join(found)}")
+                              done.add(name)
+                          else:
+                              running[pool.submit(work, name, step)] = start
+                          continue
+                      if not running:
+                          raise TrainError("the build can start nothing it has left: " + ", ".join(sorted(n for n, _ in waiting)))
+                      for future in wait(running, return_when=FIRST_COMPLETED).done:
+                          name, step = running.pop(future)
+                          done.add(name)
+                          try:
+                              result = future.result()
+                          except TrainError as error:
+                              errors[name] = error
+                              log(f"::error::{name}: {redact(str(error))}")
+                              continue
+                          if step == "packages":
+                              packages[name] = result
+                              if name not in hosts:
+                                  waiting.add((name, "tests"))
+              # Something that failed while what it needs was failing too is not a failure of its own: with one job it would not
+              # have been built, and Merryn would file a second ticket for one cause.
+              blocked = {name: found for name in names if (found := broken(name))}
+              return {n: str(errors[n]) for n in names if n in errors and n not in blocked}, blocked, errors
 
 
           def carry_results(plan):
@@ -2896,8 +3012,8 @@ jobs:
 
 
           def build_repo(plan, name, repo, train_ids, version, env):
-              """Build, pack and test one selected repository (or build and test one host); returns the packages it packed.
-              version is the train label. Raises TrainError where it fails; cmd_build decides what still runs after that."""
+              """Build and pack one selected repository (or build and test one host); returns the packages it packed. Its tests
+              are test_repo's. version is the train label. Raises TrainError where it fails; cmd_build decides what still runs after that."""
               packages = []
               # {id: the version it packs at}: each project's own major.minor with the train's stamp (cmd_plan).
               train = plan.get("versions", {})
@@ -2919,7 +3035,6 @@ jobs:
               if repo.get("host"):
                   point_at_local_feed(src, train_ids)
                   build_host(repo, src, env)
-                  log("::endgroup::")
                   log(f"{name} (host): built and tested against train {version}, nothing packed")
                   return packages
               # Pack from a copy taken before anything is built: never pack a tree the source-graph switch touched.
@@ -2929,17 +3044,32 @@ jobs:
               for tree in (src, pack):
                   point_at_local_feed(tree, train_ids)
               # Pack before testing: a pin bumped to the train version can only restore once the upstream package is in
-              # the local feed, and the project order puts it there first. Publishing is still gated on the tests below.
+              # the local feed, and the project order puts it there first. Publishing is still gated on the tests (test_repo).
+              # Packed next to the feed and moved in whole: another repository may be restoring from it right now.
+              packed = WORK / "packed" / name
+              FEED.mkdir(parents=True, exist_ok=True)
               for path in repo["ships"]:
-                  run_reported(["dotnet", "pack", path, "-c", "Release", "-o", FEED,
+                  run_reported(["dotnet", "pack", path, "-c", "Release", "-o", packed,
                                 *pack_properties(plan["build"], plan["revision"])], cwd=pack, env=env)
+                  for file in sorted(packed.iterdir()):
+                      file.replace(FEED / file.name)
               for path in repo["ships"]:
                   project = next(p for p in repo["projects"] if p["path"] == path)
                   packages.append({"repo": name, **check_package(project["id"], train[project["id"]], train)})
+              log(f"{name}: {len(repo['ships'])} package(s) at " +
+                  ", ".join(sorted({p["version"] for p in packages})) + f" (train {version})" +
+                  (f"; {len(repo['project_order']) - len(repo['ships'])} unchanged, not packed"
+                   if len(repo["ships"]) < len(repo["project_order"]) else ""))
+              return packages
+
+
+          def test_repo(name, repo, env):
+              """Run one selected repository's test gate from source, after build_repo packed it."""
+              src = checkout_dir(SRC, name)
               if repo.get("tests_from"):
                   log(f"{name}: tests not run again, they passed on the same sources in run {repo['tests_from']['run']}")
                   repo["tests"] = "reused"
-              elif repo["test"]:
+              elif repo.get("test"):
                   args = ["dotnet", "test", repo["solution_file"], "-c", "Release"]
                   if repo["source_graph"]:
                       args.append(f"-p:{SWITCH}=true")
@@ -2950,12 +3080,6 @@ jobs:
                   repo["tests"] = "passed"
               else:
                   log(f"{name}: tests skipped (\"test\": false in the manifest)")
-              log("::endgroup::")
-              log(f"{name}: {len(repo['ships'])} package(s) at " +
-                  ", ".join(sorted({p["version"] for p in packages})) + f" (train {version})" +
-                  (f"; {len(repo['project_order']) - len(repo['ships'])} unchanged, not packed"
-                   if len(repo["ships"]) < len(repo["project_order"]) else ""))
-              return packages
 
 
           def build_host(repo, src, env):
@@ -3296,7 +3420,7 @@ jobs:
                   lines += ["", f"❌ **Failed** ({len(plan['failed'])}; nothing is published):", ""]
                   lines += [f"- {name}: {redact(reason)}" for name, reason in plan["failed"].items()]
                   if plan.get("blocked"):
-                      lines += ["", "Not built, because something they need failed: " +
+                      lines += ["", "Held back, because something they need failed: " +
                                 ", ".join(f"{name} (needs {', '.join(needs)})" for name, needs in plan["blocked"].items()) + "."]
               if plan["promoted"]:
                   lines += ["", f"Promoted (main fast-forwarded, tagged `train/{plan['version']}`): {', '.join(plan['promoted'])}."]
