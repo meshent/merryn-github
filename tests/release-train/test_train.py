@@ -440,7 +440,10 @@ Failed!  - Failed:     4, Passed:  9391, Skipped:     0, Total:  9395, Duration:
                     {"org": "o", "repos": ["A"], "frontends": [{"gate": ["npm test"]}]},
                     {"org": "o", "repos": ["A"], "frontends": [{"repo": "W", "gate": []}]},
                     {"org": "o", "repos": ["A"], "frontends": [{"repo": "W", "gate": "npm test"}]},
-                    {"org": "o", "repos": ["A"], "frontends": [{"repo": "W", "gate": ["npm test", " "]}]}):
+                    {"org": "o", "repos": ["A"], "frontends": [{"repo": "W", "gate": ["npm test", " "]}]},
+                    {"org": "o", "repos": ["A"], "frontends": [{"repo": "W", "gate": ["npm test"], "shards": 4}]},  # no $GATE_SHARD
+                    *({"org": "o", "repos": ["A"], "frontends": [{"repo": "W", "gate": ["t $GATE_SHARD"], "shards": n}]}
+                      for n in (0, 21, "4", True, 1.5))):
             path.write_text(json.dumps(bad))
             with self.assertRaises(self.train.TrainError, msg=json.dumps(bad)):
                 self.train.load_manifest(path)
@@ -474,7 +477,9 @@ Failed!  - Failed:     4, Passed:  9391, Skipped:     0, Total:  9395, Duration:
         self.assertNotIn("restore-keys", cache["with"])
         self.assertIn("steps.plan.outputs.nuget-cache == 'on'", cache["if"])
         ready = (workflow.get("on") or workflow[True])["workflow_call"]["outputs"]["frontends-ready"]["value"]
-        self.assertEqual(ready, "${{ jobs.frontend-gates.result == 'success' && jobs.release.outputs.frontends-promotable || '' }}")
+        # Every gate passed in this run, or the source job left no gate to run because each passed before on the same commit.
+        self.assertEqual(ready, "${{ (jobs.frontend-gates.result == 'success' || (jobs.frontend-gates.result == 'skipped' && "
+                                "jobs.source.outputs.frontends-matrix == '[]')) && jobs.release.outputs.frontends-promotable || '' }}")
 
     def test_frontends_promotable_is_written_only_when_nothing_stranded(self):
         from unittest.mock import patch
@@ -1586,6 +1591,7 @@ class Frontends(Fixture):
         job_env = yaml.safe_load(WORKFLOW.read_text(encoding="utf-8"))["jobs"]["frontend-gates"].get("env", {})
         contexts = {"${{ matrix.frontend.repo }}": row["repo"], "${{ matrix.frontend.sha }}": row["sha"],
                     "${{ matrix.frontend.digest }}": row["digest"], "${{ toJSON(matrix.frontend.gate) }}": json.dumps(row["gate"]),
+                    "${{ matrix.frontend.shard }}": row["shard"],
                     "${{ github.workspace }}/_frontends": str(self.root / "frontends")}
 
         def fill(value):
@@ -1626,7 +1632,7 @@ class Frontends(Fixture):
         rows = json.loads(self.outputs()["frontends-matrix"])
         archive = self.root / "frontends" / "Web.tar"
         self.assertEqual(rows, [{"repo": "Web", "sha": sha, "gate": self.GATE,
-                                 "digest": self.module.sha256_of(archive)}])
+                                 "digest": self.module.sha256_of(archive), "shard": "1/1"}])
         with tarfile.open(archive) as tar:
             self.assertEqual(tar.extractfile("src/index.html").read(), b"<p>v2</p>")
             self.assertFalse(any(n.startswith(".git/") for n in tar.getnames()))
@@ -1654,6 +1660,104 @@ class Frontends(Fixture):
         self.assertIn("::error::Web: gate command failed", done.stdout)
         self.assertFalse((tree / "dist").exists())                                  # stopped at the first failure
         self.assertIn("❌ Frontend Web", self.gate_summary.read_text())
+
+    def test_shards_give_one_row_each_and_together_run_every_test_once(self):
+        note = self.root / "ran.txt"
+        gate = ["node --test --test-shard=$GATE_SHARD test/*.test.mjs"]
+        self.manifest([{"repo": "Lib", "test": False}], frontends=[{"repo": "Web", "gate": gate, "shards": 3}])
+        self.commit_to("Web", "release", {f"test/{n}.test.mjs":
+                       f"import test from 'node:test'; import {{appendFileSync}} from 'node:fs'; "
+                       f"test('t', () => appendFileSync({json.dumps(str(note))}, '{n} '));" for n in "abcde"})
+        self.assertEqual(self.train("plan").returncode, 0)
+        rows = json.loads(self.outputs()["frontends-matrix"])
+        self.assertEqual([r["shard"] for r in rows], ["1/3", "2/3", "3/3"])
+        self.assertEqual(len({(r["repo"], r["sha"], r["digest"]) for r in rows}), 1)
+        self.assertEqual(json.loads((self.root / "handoff/source.json").read_text())["frontends"],
+                         [{"repo": "Web", "sha": rows[0]["sha"]}])                 # one frontend, not three
+        for row in rows:
+            done, _ = self.gate(row)
+            self.assertEqual(done.returncode, 0, done.stdout)
+            self.assertIn(f"(part {row['shard']})", self.gate_summary.read_text())
+        self.assertEqual(sorted(note.read_text().split()), list("abcde"))
+
+    def recorded(self, result="success", rows=None):
+        self.feed_env.update(TRAIN_GATED_ROWS=rows or self.outputs()["frontends-matrix"], TRAIN_GATES_RESULT=result)
+        done = self.train("record-gates")
+        self.assertEqual(done.returncode, 0, done.stdout)
+        return done.stdout
+
+    def marked(self, ref):
+        return subprocess.run(["git", "show-ref", "--verify", "--quiet", ref], cwd=self.bare("Web")).returncode == 0
+
+    def rows(self):
+        self.out.unlink(missing_ok=True)
+        done = self.train("plan")
+        self.assertEqual(done.returncode, 0, done.stdout)
+        return json.loads(self.outputs()["frontends-matrix"])
+
+    def test_a_gate_that_passed_on_the_same_commit_is_not_run_again_and_still_promotes(self):
+        self.feed_env.update(TRAIN_REUSE_TESTS="true", REPOS_TOKEN="secret", GITHUB_REPOSITORY="o/Lib", GITHUB_RUN_ID="7")
+        sha = self.commit_to("Web", "release", {"src/index.html": "<p>v2</p>"})
+        self.assertEqual(len(self.rows()), 1)
+        self.assertIn("Recorded passed gates for Web", self.recorded())
+        self.assertEqual(self.rev("Web", f"refs/train-gates/{sha}"), sha)
+        self.live()
+        self.assertEqual(self.rows(), [])                                       # the live run on the same commit
+        for command in ("build", "publish", "promote"):
+            done = self.train(command)
+            self.assertEqual(done.returncode, 0, f"{command}: {done.stdout}")
+        self.assertEqual(self.outputs()["frontends-promotable"], f"Web={sha}")     # it still rides
+
+    def test_what_makes_a_passed_gate_run_again(self):
+        self.feed_env.update(TRAIN_REUSE_TESTS="true", REPOS_TOKEN="secret", GITHUB_REPOSITORY="o/Lib")
+        self.commit_to("Web", "release", {"src/index.html": "<p>v2</p>"})
+        ran = json.dumps(self.rows())
+        mark = f"refs/train-gates/{self.rev('Web', 'release')}"
+        self.recorded()
+        self.assertEqual(self.rows(), [])
+        for name, value in (("TRAIN_REUSE_TESTS", "false"), ("REPOS_TOKEN", "another"), ("TRAIN_GATE_RUNNER", "big"),
+                            ("TRAIN_GATE_NODE", "24")):
+            before = self.feed_env.get(name)
+            self.feed_env[name] = value
+            self.assertEqual(len(self.rows()), 1, name)
+            self.feed_env[name] = before if before is not None else ""
+            self.assertEqual(self.rows(), [], name)
+        self.manifest([{"repo": "Lib", "test": False}], frontends=[{"repo": "Web", "gate": [*self.GATE, "true"]}])
+        self.assertEqual(len(self.rows()), 1)                                   # another gate
+        self.manifest([{"repo": "Lib", "test": False}], frontends=[{"repo": "Web", "gate": self.GATE}])
+        self.assertTrue(self.marked(mark))
+        self.assertIn("Dropped any earlier passed gate of Web", self.recorded("failure", ran))
+        self.assertEqual(len(self.rows()), 1)                                   # it failed since
+        self.assertFalse(self.marked(mark))                                     # and Web's own CI must run its suite again
+        self.assertNotIn("::warning::", self.recorded("failure", ran))          # a mark already gone is fine
+        self.recorded("success", ran)
+        self.assertEqual(self.rows(), [])
+        self.assertTrue(self.marked(mark))
+        sha = self.commit_to("Web", "release", {"src/index.html": "<p>v3</p>"})
+        self.assertEqual([r["sha"] for r in self.rows()], [sha])                # another commit
+
+    def test_a_failed_gate_loses_its_mark_even_when_the_record_cannot_be_written(self):
+        self.feed_env.update(TRAIN_REUSE_TESTS="true", REPOS_TOKEN="secret", GITHUB_REPOSITORY="o/Lib")
+        sha = self.commit_to("Web", "release", {"src/index.html": "<p>v2</p>"})
+        ran = json.dumps(self.rows())
+        self.recorded()
+        self.assertTrue(self.marked(f"refs/train-gates/{sha}"))
+        hook = self.bare("Lib") / "hooks" / "pre-receive"
+        hook.parent.mkdir(exist_ok=True)
+        hook.write_text("#!/bin/sh\nexit 1\n")
+        hook.chmod(0o755)
+        self.assertIn("::warning::This run's gates were not recorded", self.recorded("failure", ran))
+        self.assertFalse(self.marked(f"refs/train-gates/{sha}"))
+        self.recorded("success", ran)                                           # and no mark without its record
+        self.assertFalse(self.marked(f"refs/train-gates/{sha}"))
+
+    def test_a_gate_at_an_overridden_ref_is_not_recorded(self):
+        self.feed_env.update(TRAIN_REUSE_TESTS="true", REPOS_TOKEN="secret", GITHUB_REPOSITORY="o/Lib")
+        sha = self.commit_to("Web", "lane", {"src/index.html": "<p>lane</p>"}, new=True)
+        self.feed_env["TRAIN_REF_OVERRIDES"] = "Web=lane"
+        self.assertEqual([r["sha"] for r in self.rows()], [sha])
+        self.assertNotIn("Recorded", self.recorded())
+        self.assertEqual(len(self.rows()), 1)
 
     def test_a_live_train_leaves_a_frontend_s_main_to_the_caller_s_promote_only(self):
         sha = self.commit_to("Web", "release", {"src/index.html": "<p>v2</p>"})
@@ -2759,9 +2863,15 @@ class Boundary(unittest.TestCase):
 
     # --- the isolated build and the trusted job boundary --------------------------------------------------------------
 
-    def test_only_the_source_and_release_jobs_hold_a_secret(self):
+    def test_only_the_trusted_jobs_hold_a_secret(self):
         holders = sorted(name for name, job in self.jobs.items() if "secrets." in json.dumps(job))
-        self.assertEqual(holders, ["merryn-gate", "release", "source"])
+        self.assertEqual(holders, ["merryn-gate", "record-gates", "release", "source"])
+        # record-gates runs the trusted script on a runner of its own and takes nothing a gate wrote: no cache, no artifact.
+        steps = self.jobs["record-gates"]["steps"]
+        self.assertEqual([st.get("uses", "").split("@")[0] or st["name"] for st in steps],
+                         ["actions/checkout", "Write the train script", "Record the frontends' gates, for the next run"])
+        self.assertEqual(steps[0]["with"]["sparse-checkout"], "${{ inputs.manifest }}")
+        self.assertEqual(self.jobs["record-gates"]["permissions"], {"contents": "read"})
         # merryn-gate reads the approved heads only (ls-remote), outside any checkout: no step there pushes or builds.
         self.assertNotIn("dotnet", json.dumps(self.jobs["merryn-gate"]["steps"]))
 
@@ -2800,6 +2910,9 @@ class Boundary(unittest.TestCase):
                     self.assertEqual(step["with"]["sparse-checkout"], "${{ inputs.manifest }}", job)
         # The trusted jobs start only after their inputs and run on fresh runners of their own.
         self.assertEqual(self.jobs["release"]["needs"], ["source", "train"])
+        gates = self.jobs["record-gates"]
+        self.assertEqual((gates["needs"], gates["runs-on"]), (["source", "frontend-gates"], "${{ inputs.control-runner }}"))
+        self.assertEqual(gates["env"]["TRAIN_GATED_ROWS"], "${{ needs.source.outputs.frontends-matrix }}")   # never a gate's word
         self.assertEqual(self.jobs["release"]["runs-on"], "${{ inputs.control-runner }}")
         self.assertEqual(self.jobs["source"]["runs-on"], "${{ inputs.control-runner }}")
         self.assertNotEqual(self.jobs["train"]["runs-on"], self.jobs["source"]["runs-on"])  # never the build's runner input
