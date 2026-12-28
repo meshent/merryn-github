@@ -180,6 +180,137 @@ class Unit(unittest.TestCase):
         self.assertEqual([p["id"] for p in state["packages"]], ["Low.Lib", "Mid.Lib", "Side.Lib"])
         self.assertEqual((state["failed"], state["blocked"]), ({}, {}))
 
+    # --- several repositories at once -----------------------------------------------------------------------------------
+
+    def run_build(self, needs, jobs, hosts=(), fail=(), hold=None):
+        """run_build over `needs`, with work that only notes itself: (failed, blocked, the steps in the order they started,
+        the most that ran together). `hold` maps a step to one that must have started before it may end."""
+        started, together, now, lock = [], [0], [0], threading.Condition()
+
+        def step(kind):
+            def go(name):
+                with lock:
+                    started.append((name, kind))
+                    now[0] += 1
+                    together[0] = max(together[0], now[0])
+                    lock.notify_all()
+                    want = (hold or {}).get((name, kind))
+                    if want:
+                        self.assertTrue(lock.wait_for(lambda: want in started, 10), f"{want} never started beside {name}")
+                    now[0] -= 1
+                if (name, kind) in fail:
+                    raise self.train.TrainError(f"{name} {kind}")
+                return [name]
+            return go
+
+        packages = {}
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            failed, blocked, _ = self.train.run_build(list(needs), list(hosts), {n: set(d) for n, d in needs.items()}, jobs,
+                                                      step("packages"), step("tests"), packages)
+        self.out = out.getvalue()
+        return failed, blocked, started, together[0]
+
+    def test_one_job_finishes_each_repository_with_its_tests_before_the_next(self):
+        needs = {"Low": [], "Side": [], "Mid": ["Low"], "Api": ["Mid"]}
+        _, _, started, together = self.run_build(needs, 1, hosts=["Api"])
+        self.assertEqual(started, [("Low", "packages"), ("Low", "tests"), ("Side", "packages"), ("Side", "tests"),
+                                   ("Mid", "packages"), ("Mid", "tests"), ("Api", "packages")])
+        self.assertEqual(together, 1)
+        failed, blocked, started, _ = self.run_build(needs, 1, hosts=["Api"], fail=[("Low", "tests")])
+        self.assertEqual((failed, blocked), ({"Low": "Low tests"}, {"Mid": ["Low"], "Api": ["Mid"]}))
+        self.assertNotIn(("Mid", "packages"), started)
+
+    def test_with_several_jobs_a_repository_waits_for_packages_not_for_tests_and_a_host_for_every_package(self):
+        # Low's tests end only once Mid's packages have started: waiting for Low's tests would hang here.
+        needs = {"Low": [], "Mid": ["Low"], "Side": [], "Api": ["Low"]}
+        failed, blocked, started, together = self.run_build(needs, 2, hosts=["Api"],
+                                                            hold={("Side", "packages"): ("Mid", "packages"),
+                                                                  ("Low", "tests"): ("Api", "packages")})
+        self.assertEqual((failed, blocked), ({}, {}))
+        self.assertEqual(together, 2)
+        self.assertLess(started.index(("Low", "packages")), started.index(("Mid", "packages")))
+        # Api names Low only, and still starts after every repository's packages.
+        self.assertGreater(started.index(("Api", "packages")),
+                           max(started.index((n, "packages")) for n in ("Low", "Mid", "Side")))
+        self.assertIn("[Mid] started: Mid (tests)", self.out)
+
+    def test_never_more_than_the_jobs_asked_for(self):
+        _, _, started, together = self.run_build({f"R{i}": [] for i in range(9)}, 3)
+        self.assertEqual((len(started), len(set(started))), (18, 18))
+        self.assertLessEqual(together, 3)
+
+    def test_what_fails_beside_the_failure_it_depends_on_is_blocked_and_not_a_second_failure(self):
+        # Mid was already being built when Low's tests failed, and failed too: one cause, one ticket.
+        needs = {"Low": [], "Mid": ["Low"], "Top": ["Mid"], "Side": []}
+        failed, blocked, started, _ = self.run_build(needs, 2, fail=[("Low", "tests"), ("Mid", "tests"), ("Side", "tests")])
+        self.assertEqual(failed, {"Low": "Low tests", "Side": "Side tests"})
+        self.assertEqual(blocked, {"Mid": ["Low"], "Top": ["Mid"]})
+
+    def test_an_error_that_is_not_the_train_s_own_still_ends_the_build(self):
+        def boom(name):
+            raise RuntimeError("disk full")
+        with contextlib.redirect_stdout(io.StringIO()), self.assertRaisesRegex(RuntimeError, "disk full"):
+            self.train.run_build(["A", "B"], [], {"A": set(), "B": {"A"}}, 2, boom, boom, {})
+
+    def test_the_packages_are_listed_in_train_order_whatever_finished_first(self):
+        from unittest.mock import patch
+        self.train.PLAN.parent.mkdir(parents=True, exist_ok=True)
+        names = ["A", "B", "C"]
+        self.train.PLAN.write_text(json.dumps({
+            "version": "0.0.1", "train_ids": [], "dry_run": True, "repo_order": names, "selected": names, "repo_edges": {},
+            "packages": [], "repos": {n: {"repo": n, "projects": []} for n in names}}))
+        gate = {n: threading.Event() for n in names}
+
+        def build_repo(plan, name, *rest):
+            if name != "C":
+                self.assertTrue(gate["C"].wait(10))
+            gate[name].set()
+            return [{"id": name}]
+
+        with patch.dict(os.environ, TRAIN_BUILD_JOBS="3"), patch.object(self.train, "build_repo", build_repo), \
+                patch.object(self.train, "test_repo", lambda *a: None), contextlib.redirect_stdout(io.StringIO()):
+            self.train.cmd_build()
+        self.assertEqual([p["id"] for p in json.loads(self.train.PLAN.read_text())["packages"]], names)
+
+    def test_the_jobs_follow_the_cpus_unless_they_are_named(self):
+        from unittest.mock import patch
+        for cpus, jobs in ((1, 1), (3, 1), (7, 1), (8, 2), (16, 4)):
+            with patch.object(self.train, "cores", lambda: cpus), patch.dict(os.environ, TRAIN_BUILD_JOBS="0"):
+                self.assertEqual(self.train.build_jobs(), jobs)
+        with patch.dict(os.environ, TRAIN_BUILD_JOBS="6"):
+            self.assertEqual(self.train.build_jobs(), 6)
+        for bad in ("-1", "2.5", "x"):
+            with patch.dict(os.environ, TRAIN_BUILD_JOBS=bad), self.assertRaises(self.train.TrainError):
+                self.train.build_jobs()
+
+    def test_a_container_s_cpu_quota_counts_and_no_quota_is_the_machine(self):
+        from unittest.mock import patch
+        def with_files(files):
+            def read(path, *a, **k):
+                if str(path) in files:
+                    return files[str(path)]
+                raise FileNotFoundError(path)
+            with patch.object(self.train.Path, "read_text", read), patch.object(self.train.os, "cpu_count", lambda: 32):
+                return self.train.cores()
+        v1 = "/sys/fs/cgroup/cpu/cpu.cfs_{}_us"
+        self.assertEqual(with_files({"/sys/fs/cgroup/cpu.max": "300000 100000\n"}), 3)
+        self.assertEqual(with_files({"/sys/fs/cgroup/cpu.max": "50000 100000\n"}), 1)
+        self.assertEqual(with_files({"/sys/fs/cgroup/cpu.max": "max 100000\n"}), 32)
+        self.assertEqual(with_files({v1.format("quota"): "1600000\n", v1.format("period"): "100000\n"}), 16)
+        self.assertEqual(with_files({v1.format("quota"): "-1\n", v1.format("period"): "100000\n"}), 32)
+        self.assertEqual(with_files({}), 32)
+
+    def test_each_line_of_a_command_names_its_repository_when_several_run(self):
+        script = Path(self.tmp.name) / "two.py"
+        script.write_text("print('one')\nprint('two')\n")
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            self.train.LANE.prefix = "[Lib] "
+            try:
+                self.train.run_reported([sys.executable, script])
+            finally:
+                self.train.LANE.prefix = ""
+        self.assertIn("[Lib] one\n[Lib] two\n", out.getvalue())
+
     # --- what failed, for Merryn (merryn-report sends it, one blocker ticket per entry) --------------------------------
 
     TEST_OUTPUT = """\

@@ -153,6 +153,14 @@ and the branch is still built and tested. A failure anywhere publishes nothing. 
 does not stop the build step: every repository and host that does not depend on the one that failed is still built and
 tested, and the step then fails naming every failure and what was not built because of it, so one run reports them all.
 
+**Several repositories at once.** On a runner with eight CPUs or more the build job works on one repository for every four
+CPUs (`build-jobs` names another number); on a smaller one, on one after another. Above one:
+- A repository waits for the *packages* of what it depends on, not for their tests. A host waits for every repository's
+  packages. Packages are built first, then hosts (their tests take longest), then the packages' own tests.
+- Nothing is published until every test has passed, exactly as before. A repository that fails while one it needs also fails
+  is listed as blocked by it, so one cause makes one ticket.
+- The log mixes the repositories' output, so every line starts with `[<repository>]`.
+
 Put the wrapper in the tenant's aggregator repository (meshNet for meshNet). It has **no schedule**: a release is
 proposed (when its planned group of work is done, or after a few days of accumulated work) and is dispatched live
 only on the owner's yes. A hotfix train is the same dispatch.
@@ -271,6 +279,7 @@ then dispatch it with `dry-run: false` once the owner says yes.
 | `ref-overrides` | dry runs only: `repo=ref` entries, one per line or comma-separated, taken at that branch instead of `ref`, so a lane branch can ride a rehearsal before it merges (`meshNet.Pay=wip/pay`). Conflicting refs for the same repository fail before checkout or deletion of existing work; identical repeated assignments are accepted. A live train with any override refuses to start, and a name that is not in the manifest fails the plan |
 | `split` | a branch name that cuts this release off `ref`. Before the plan, every manifest repository (hosts too) that has no branch of that name gets one at `ref`'s tip; a repository that already has it is left exactly as it is. The train then assembles from the split branch and a live train promotes it, so lanes keep merging into `ref` while the release is settled: a fix for the release merges into the split branch (and into `ref`), and a second dispatch with the same `split` continues the same release without picking up anything merged into `ref` since. A dry run splits too (a branch is created; nothing is published and neither `ref` nor main moves). Refused: `main`, `ref` itself, a name git cannot keep beside `ref` (`release/1` beside `release`; use `release-2026-01-31`), and a repository that has neither branch (nothing is created). After a live split train, main is ahead of `ref` by the train's own commits, which the next train from `ref` reconciles; a fix that was merged only into the split branch must be merged into `ref` first, and that train says so |
 | `runner` | the runner label the train job runs on; default `ubuntu-latest`. The host test suites are CPU-bound (the plan logs the runner's CPU count), so a larger runner shortens the train roughly in proportion to its cores |
+| `build-jobs` | how many repositories the train job builds and tests at once; default `0`, one for every four CPUs of the runner (a container's CPU quota counts), at least one |
 | `control-runner` | the runner label every other job runs on (merryn-gate, source, release, frontend-gates, merryn-report); default `ubuntu-latest`. Source and release hold the tokens, so name only an ephemeral runner: GitHub-hosted, or one that gives each job a fresh container or VM (coordinator:C155) |
 | `dry-run` | build, test and pack only, then upload the local feed; default `true` |
 | `reuse-tests` | do not run a repository's tests again when an earlier run passed them on the same inputs (see "Reused test results" above); default `false` |
