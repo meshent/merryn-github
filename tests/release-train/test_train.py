@@ -149,11 +149,11 @@ class Unit(unittest.TestCase):
                 raise self.train.TrainError(f"command failed (1): dotnet test {name}")
             return [] if repo.get("host") else [{"repo": name, "id": f"{name}.Lib", "version": version}]
 
-        with patch.object(self.train, "build_repo", build_repo):
+        with patch.dict(os.environ, TRAIN_BUILD_JOBS="1"), patch.object(self.train, "build_repo", build_repo):
             with self.assertRaises(self.train.TrainError) as raised:
                 self.train.cmd_build()
         self.assertEqual(built, ["Low", "Side", "Auth", "Pay"])
-        self.assertIn("2 failed: Low, Pay; not built because of them: Mid, Api. Nothing is published.", str(raised.exception))
+        self.assertIn("2 failed: Low, Pay; held back because of them: Mid, Api. Nothing is published.", str(raised.exception))
         state = json.loads(self.train.PLAN.read_text())
         self.assertEqual(sorted(state["failed"]), ["Low", "Pay"])
         self.assertEqual(state["blocked"], {"Mid": ["Low"], "Api": ["Mid"]})
@@ -167,12 +167,13 @@ class Unit(unittest.TestCase):
         text = summary.read_text()
         self.assertIn("**Failed** (2; nothing is published)", text)
         self.assertIn("- Low: command failed (1): dotnet test Low", text)
-        self.assertIn("Not built, because something they need failed: Mid (needs Low), Api (needs Mid).", text)
+        self.assertIn("Held back, because something they need failed: Mid (needs Low), Api (needs Mid).", text)
 
         # Every repository and host passing: the packages are listed for publish, nothing is recorded as failed.
         built.clear()
         self.train.PLAN.write_text(json.dumps(plan))
-        with patch.object(self.train, "build_repo", lambda plan, name, repo, *a: built.append(name) or (
+        with patch.dict(os.environ, TRAIN_BUILD_JOBS="1"), \
+                patch.object(self.train, "build_repo", lambda plan, name, repo, *a: built.append(name) or (
                 [] if repo.get("host") else [{"repo": name, "id": f"{name}.Lib"}])):
             self.train.cmd_build()
         self.assertEqual(built, ["Low", "Mid", "Side", "Api", "Auth", "Pay"])
@@ -225,6 +226,7 @@ class Unit(unittest.TestCase):
         needs = {"Low": [], "Mid": ["Low"], "Side": [], "Api": ["Low"]}
         failed, blocked, started, together = self.run_build(needs, 2, hosts=["Api"],
                                                             hold={("Side", "packages"): ("Mid", "packages"),
+                                                                  ("Mid", "packages"): ("Side", "packages"),
                                                                   ("Low", "tests"): ("Api", "packages")})
         self.assertEqual((failed, blocked), ({}, {}))
         self.assertEqual(together, 2)

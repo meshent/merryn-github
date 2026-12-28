@@ -2923,7 +2923,7 @@ jobs:
                   # Data for the merryn-report job, which checks it again: this job ran the repositories' code.
                   output("failures", failures_output(failures))
                   raise TrainError(f"{len(failed)} failed: {', '.join(failed)}" +
-                                   (f"; not built because of them: {', '.join(blocked)}" if blocked else "") +
+                                   (f"; held back because of them: {', '.join(blocked)}" if blocked else "") +
                                    ". Nothing is published.")
 
 
@@ -3420,7 +3420,7 @@ jobs:
                   lines += ["", f"❌ **Failed** ({len(plan['failed'])}; nothing is published):", ""]
                   lines += [f"- {name}: {redact(reason)}" for name, reason in plan["failed"].items()]
                   if plan.get("blocked"):
-                      lines += ["", "Not built, because something they need failed: " +
+                      lines += ["", "Held back, because something they need failed: " +
                                 ", ".join(f"{name} (needs {', '.join(needs)})" for name, needs in plan["blocked"].items()) + "."]
               if plan["promoted"]:
                   lines += ["", f"Promoted (main fast-forwarded, tagged `train/{plan['version']}`): {', '.join(plan['promoted'])}."]
