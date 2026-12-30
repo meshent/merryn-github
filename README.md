@@ -260,6 +260,17 @@ and fails, which removes it even when the record cannot be written. A mark says 
 a repository that skips its suite on one needs a gate at least as strict as that suite, a refusal of skipped tests
 included, before its marks are written.
 
+**The API check** (`api-check`). A train builds the packages and hosts that use a changed package, so a break shows there. A
+run that publishes one repository on its own builds none of them. With the input on, the build job compares each package it
+packed with that package's newest version on the feed, using Microsoft's `Microsoft.DotNet.ApiCompat.Tool` on the two
+`.nupkg` files. A removed or changed public member, a member added to an interface, or a dropped target framework fails the
+repository, and nothing is published. No project opts in or names a baseline.
+
+A break that is meant is listed in a `CompatibilitySuppressions.xml` beside the project's `.csproj` (`apicompat package
+<new> --baseline-package <old> --generate-suppression-file` writes it). It is then accepted, and the run's summary names
+it. The check does not see a change in behavior, in stored data, or a new interface member whose default body throws. Its result
+is the build job's word, like a test's.
+
 **Package ownership.** A package is published only from the repository that owns it: the one GitHub Packages links it
 to. A package the registry has never seen (its first train) or holds unlinked needs the caller's exact declaration in
 the manifest, `"package-owners": { "<package id>": "<repo>" }`; a declaration never overrides a registry link.
@@ -284,6 +295,8 @@ then dispatch it with `dry-run: false` once the owner says yes.
 | `dry-run` | build, test and pack only, then upload the local feed; default `true` |
 | `reuse-tests` | do not run a repository's tests again when an earlier run passed them on the same inputs (see "Reused test results" above); default `false` |
 | `retest` | with `reuse-tests`, run every test in this run anyway and record the results; default `false` |
+| `api-check` | compare every package this run packs with its newest published version, and fail the build on a breaking change (see "The API check" below); default `false` |
+| `expected-heads` | `repo=sha` entries (full commit ids): the run fails before the build unless each named repository's ref is at that commit. For a caller whose owner approved exact commits; default none |
 | `override` | run even when the org variable `ACTIONS_BUDGET_STATE` is `hard`. The train runs at `soft`; at `hard` only an override runs |
 | `dotnet-version` | default `10.0.x` |
 | secret `repos-token` | the source job reads every manifest repository with it; on a live train the release job also pushes `main` and `train/*` tags. Never reaches the build job |
