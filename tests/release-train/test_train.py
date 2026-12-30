@@ -1684,6 +1684,109 @@ class Split(Fixture):
             self.assertEqual(self.module.train_ref(), "release-1")
 
 
+class ExpectedHeads(Fixture):
+    """expected-heads: a run builds exactly the commits its owner approved. Git only, no dotnet."""
+
+    def test_a_ref_at_the_approved_commit_passes_and_one_that_moved_stops_before_the_build(self):
+        self.two_repos()
+        self.release_branches("Up", "Down")
+        self.manifest(["Up", "Down"])
+        approved = self.rev("Up", "release")
+        self.feed_env.update(TRAIN_REF="release", TRAIN_EXPECTED_HEADS=f"Up={approved}")
+        good = self.train("source")
+        self.assertEqual(good.returncode, 0, good.stdout)
+        moved = self.commit_to("Up", "release", {"Up.Lib/More.cs": "namespace Up; public class C {}"})
+        stale = self.train("source")
+        self.assertNotEqual(stale.returncode, 0, stale.stdout)
+        self.assertIn(f"Up: expected {approved[:12]}, release is at {moved[:12]}", stale.stdout)
+        self.assertFalse((self.root / "handoff/source.json").exists())
+
+    def test_an_abbreviated_commit_an_unknown_repository_and_promote_only_are_refused(self):
+        self.two_repos()
+        self.manifest(["Up", "Down"])
+        self.feed_env["TRAIN_EXPECTED_HEADS"] = f"Up={self.rev('Up', 'main')[:12]}, Other={'a' * 40}"
+        result = self.train("source")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("is not a full commit id", result.stdout)
+        self.assertIn("Other is not in the manifest", result.stdout)
+        self.feed_env["TRAIN_PROMOTE"] = "Up=abcdef1"
+        self.assertIn("does not go with promote-only", self.train("source").stdout)
+
+
+@unittest.skipUnless(os.environ.get("TRAIN_DOTNET"), "set TRAIN_DOTNET=1 to run the dotnet end-to-end tests")
+class ApiCheck(Fixture):
+    """api-check: a package is compared with its newest published version before anything is published."""
+
+    OLD = "namespace Up; public class A { public int Kept; public int Gone; } public interface I { }"
+
+    def published(self):
+        """Up.Lib is on the feed as OLD, then the check is on."""
+        self.repo("Up", {"Up.Lib/Up.Lib.csproj": csproj([]), "Up.Lib/Class.cs": self.OLD})
+        self.release_branches("Up")
+        self.manifest([{"repo": "Up", "test": False}])
+        self.live()
+        self.feed_env["TRAIN_API_CHECK"] = "true"
+        first = self.step()
+        self.assertEqual(first.returncode, 0, first.stdout)
+        self.assertIn("Up.Lib: never published, no API to compare with", first.stdout)
+        self.publish()
+        promoted = self.train("promote")
+        self.assertEqual(promoted.returncode, 0, promoted.stdout)
+        return self.plan()["versions"]["Up.Lib"]
+
+    def step(self):
+        plan = self.train("plan")
+        self.assertEqual(plan.returncode, 0, plan.stdout)
+        return self.train("build")
+
+    def plan(self):
+        return json.loads((self.root / "train/plan.json").read_text())
+
+    def test_an_addition_passes_and_a_removal_or_a_new_interface_member_fails_unless_it_is_listed(self):
+        before = self.published()
+        self.commit_to("Up", "release", {"Up.Lib/Class.cs": self.OLD + " public class New { }"})
+        added = self.step()
+        self.assertEqual(added.returncode, 0, added.stdout)
+        self.assertEqual(self.plan()["repos"]["Up"]["api"], {"Up.Lib": {"baseline": before, "accepted": []}})
+
+        self.commit_to("Up", "release", {"Up.Lib/Class.cs": self.OLD.replace(" public int Gone;", "").replace("I { }", "I { void M(); }")})
+        broken = self.step()
+        self.assertNotEqual(broken.returncode, 0, broken.stdout)
+        self.assertIn(f"2 breaking API change(s) against Up.Lib {before}", broken.stdout)
+        self.assertIn("CP0002: Member 'int Up.A.Gone'", broken.stdout)
+        self.assertIn("CP0006: Cannot add interface member 'void Up.I.M()'", broken.stdout)
+        self.assertEqual(self.plan()["packages"], [])                          # nothing to publish
+
+        listed = lambda *entries: "<Suppressions>" + "".join(
+            f"<Suppression><DiagnosticId>{code}</DiagnosticId><Target>{target}</Target><Left>lib/net10.0/Up.Lib.dll</Left>"
+            f"<Right>lib/net10.0/Up.Lib.dll</Right><IsBaselineSuppression>true</IsBaselineSuppression></Suppression>"
+            for code, target in entries) + "</Suppressions>"
+        gone, member = ("CP0002", "F:Up.A.Gone"), ("CP0006", "M:Up.I.M")
+        self.commit_to("Up", "release", {"Up.Lib/CompatibilitySuppressions.xml": listed(gone)})
+        half = self.step()
+        self.assertNotEqual(half.returncode, 0, half.stdout)                   # one listed break does not excuse another
+        self.assertIn("1 breaking API change(s)", half.stdout)
+        self.commit_to("Up", "release", {"Up.Lib/CompatibilitySuppressions.xml": listed(gone, member)})
+        accepted = self.step()
+        self.assertEqual(accepted.returncode, 0, accepted.stdout)
+        self.assertEqual(len(self.plan()["repos"]["Up"]["api"]["Up.Lib"]["accepted"]), 2)
+        summary = self.module.summary_text(self.plan(), False)
+        self.assertIn(f"Up.Lib compatible with {before} but for 2 accepted break(s)", summary)
+        self.assertIn("accepted break in Up.Lib: CP0002: Member 'int Up.A.Gone'", summary)
+
+    def test_a_comparer_that_gives_no_answer_fails_and_without_the_input_nothing_is_compared(self):
+        self.published()
+        self.commit_to("Up", "release", {"Up.Lib/Class.cs": "namespace Up; public class B { }"})
+        self.feed_env["TRAIN_API_CHECK"] = ""
+        off = self.step()
+        self.assertEqual(off.returncode, 0, off.stdout)
+        self.assertNotIn("api", self.plan()["repos"]["Up"])
+        self.module.WORK.mkdir(parents=True, exist_ok=True)
+        with self.assertRaises(self.module.TrainError) as raised, contextlib.redirect_stdout(io.StringIO()):
+            self.module.compare_api(self.root / "no-such-tool.dll", self.root / "a.nupkg", self.root / "b.nupkg")
+        self.assertIn("did not finish", str(raised.exception))
+
+
 class Frontends(Fixture):
     """A frontend has no .csproj, so these run with git and node only (no dotnet): a package repository with no project
     stands beside it, as the manifest needs one."""

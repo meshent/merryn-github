@@ -82,6 +82,9 @@
 # reuse-tests (off by default) skips a repository's tests when an earlier run passed them on the same inputs, and nothing
 # else: every run still builds, packs and verifies its own packages. The release job keeps the record of passed tests on
 # refs/train-tests/results in the calling repository, on a dry run too.
+# api-check (off by default) compares each package with its newest published version and fails the build on a breaking
+# change; expected-heads (off by default) refuses a run whose repositories are not at the commits it names. Both are for a
+# caller that publishes one repository on its own, where nothing else in the run builds against the new package.
 # The job skips while the org's ACTIONS_BUDGET_STATE is `hard`, unless `override` is set (the hotfix reserve).
 name: dotnet release train (reusable)
 
@@ -124,6 +127,14 @@ on:
         description: "With reuse-tests: run every repository's tests in this run anyway, and record the results (a failure drops an earlier pass)"
         type: boolean
         default: false
+      api-check:
+        description: "Compare every package this run packs with its newest version on the feed, and fail the build when its public API breaks code compiled against that version. A break listed in a CompatibilitySuppressions.xml beside the project is accepted and named in the summary"
+        type: boolean
+        default: false
+      expected-heads:
+        description: "repo=sha entries (one per line or comma-separated): fail before the build unless each named repository's ref is at that commit, so a run ships exactly what was approved. Not with promote-only"
+        type: string
+        default: ""
       override:
         description: Run even when vars.ACTIONS_BUDGET_STATE is 'hard' (the hotfix reserve)
         type: boolean
@@ -400,6 +411,7 @@ jobs:
       TRAIN_SPLIT: ${{ inputs.split }}
       TRAIN_DRY_RUN: ${{ inputs.dry-run }}
       TRAIN_BUILD_JOBS: ${{ inputs.build-jobs }}
+      TRAIN_API_CHECK: ${{ inputs.api-check }}
       TRAIN_REUSE_TESTS: ${{ inputs.reuse-tests && !inputs.retest }}
     steps:
       - uses: actions/setup-dotnet@v4
@@ -464,7 +476,8 @@ jobs:
 
           Environment: TRAIN_WORK, TRAIN_MANIFEST, TRAIN_REF, TRAIN_REF_OVERRIDES, TRAIN_SPLIT, TRAIN_DRY_RUN, TRAIN_VERSION, TRAIN_PROMOTE, TRAIN_FEED,
           TRAIN_HANDOFF, TRAIN_FRONTENDS, TRAIN_SOURCE_RECORD, TRAIN_EXPECTED_ORG, TRAIN_ARCHIVE, TRAIN_ARCHIVE_DIGEST,
-          TRAIN_PACKAGE_OWNERS (a local registry map), TRAIN_REUSE_TESTS, TRAIN_RUNNER, TRAIN_BUILD_JOBS, REPOS_TOKEN, PACKAGES_TOKEN, MERRYN_URL, MERRYN_TOKEN;
+          TRAIN_PACKAGE_OWNERS (a local registry map), TRAIN_REUSE_TESTS, TRAIN_RUNNER, TRAIN_BUILD_JOBS,
+          TRAIN_API_CHECK, TRAIN_EXPECTED_HEADS, REPOS_TOKEN, PACKAGES_TOKEN, MERRYN_URL, MERRYN_TOKEN;
           GITHUB_STEP_SUMMARY, GITHUB_OUTPUT, GITHUB_SERVER_URL and GITHUB_API_URL as Actions sets them.
           """
           import io
@@ -1431,19 +1444,27 @@ jobs:
               return versions
 
 
-          def feed_commit(org, package_id, version):
-              """The commit a published package was packed from: the <repository commit> its nuspec carries (Source Link
-              writes it on every pack). None when the nuspec names none. A package that cannot be read raises."""
+          def feed_package(org, package_id, version):
+              """The bytes of a published package. A package that cannot be read raises."""
               source, key, ver = _feed_source(org), package_id.lower(), version.lower()
               try:
                   if not re.match(r"https?://", source):
                       found = [p for p in Path(source).glob("*.nupkg") if p.name.lower() == f"{key}.{ver}.nupkg"]
                       if not found:
                           raise TrainError(f"{package_id} {version} is not in the feed folder {source}")
-                      data = found[0].read_bytes()
-                  else:
-                      quoted = urllib.parse.quote(key, safe="")
-                      data = _feed_get(source, f"{_feed_base(source)}/{quoted}/{ver}/{quoted}.{ver}.nupkg")
+                      return found[0].read_bytes()
+                  quoted = urllib.parse.quote(key, safe="")
+                  return _feed_get(source, f"{_feed_base(source)}/{quoted}/{ver}/{quoted}.{ver}.nupkg")
+              except (OSError, ValueError, StopIteration, KeyError) as error:
+                  raise TrainError(f"could not read {package_id} {version} from the package feed {source}: "
+                                   f"{redact(str(error))}")
+
+
+          def feed_commit(org, package_id, version):
+              """The commit a published package was packed from: the <repository commit> its nuspec carries (Source Link
+              writes it on every pack). None when the nuspec names none. A package that cannot be read raises."""
+              source, data = _feed_source(org), feed_package(org, package_id, version)
+              try:
                   with zipfile.ZipFile(io.BytesIO(data)) as z:
                       name = next(n for n in z.namelist() if n.endswith(".nuspec") and "/" not in n)
                       root = ET.fromstring(z.read(name))
@@ -1453,6 +1474,87 @@ jobs:
               repository = next((e for e in root.iter() if e.tag.split("}")[-1] == "repository"), None)
               commit = (repository.get("commit") or "").strip() if repository is not None else ""
               return commit if re.fullmatch(r"[0-9a-fA-F]{40}", commit) else None
+
+
+          # --- The API check (api-check) ------------------------------------------------------------------------------------
+
+          # Microsoft's own comparer, the one behind EnablePackageValidation, run on the packed files: the packages are packed
+          # exactly as without the check, and no project has to opt in or name a baseline.
+          API_TOOL, API_TOOL_VERSION = "Microsoft.DotNet.ApiCompat.Tool", "11.0.101"
+          API_EXCEPTIONS = "CompatibilitySuppressions.xml"
+          API_BREAK = re.compile(r"(?P<code>(?:CP|PKV)\d+): (?P<text>.+)")
+
+
+          def api_check():
+              return os.environ.get("TRAIN_API_CHECK", "").strip().lower() == "true"
+
+
+          def install_api_tool():
+              """Install the comparer from nuget.org alone (no repository's nuget.config is read); returns its .dll."""
+              home = WORK / "api-tool"
+              home.mkdir(parents=True, exist_ok=True)
+              (home / "nuget.config").write_text('<configuration><packageSources><clear /><add key="nuget.org" '
+                                                 'value="https://api.nuget.org/v3/index.json" /></packageSources></configuration>')
+              run(["dotnet", "tool", "install", API_TOOL, "--version", API_TOOL_VERSION, "--tool-path", home / "bin",
+                   "--configfile", home / "nuget.config"], cwd=home, env=dotnet_env())
+              found = sorted((home / "bin").rglob(f"{API_TOOL}.dll"))
+              if not found:
+                  raise TrainError(f"{API_TOOL} {API_TOOL_VERSION} holds no {API_TOOL}.dll")
+              return found[0]
+
+
+          def compare_api(tool, new, old, exceptions=None):
+              """The breaks the comparer names between two packages, [(code, text)], one per member whatever the number of target
+              frameworks. A comparer that fails without naming one raises: no answer is never a pass."""
+              args = ["dotnet", tool, "package", new, "--baseline-package", old]
+              if exceptions:
+                  args += ["--suppression-file", exceptions, "--permit-unnecessary-suppressions"]
+              announce(args)
+              done = subprocess.run([str(a) for a in args], cwd=WORK, env=dotnet_env(), text=True, encoding="utf-8",
+                                    errors="replace", stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+              if done.returncode == 0:
+                  return []
+              breaks = [(m["code"], re.sub(r"lib/[^/ ]+/", "", m["text"]).strip())
+                        for m in map(API_BREAK.fullmatch, done.stdout.splitlines()) if m]
+              if not breaks:
+                  raise TrainError(f"the API check of {Path(new).name} did not finish ({done.returncode}): "
+                                   f"{redact(done.stdout.strip())[-300:]}")
+              return list(dict.fromkeys(breaks))
+
+
+          def check_api(plan, tool, pack, repo):
+              """Compare each package this repository packed with its newest version on the feed: {id: {baseline, accepted}}, where
+              accepted lists the breaks the project's own CompatibilitySuppressions.xml names. Any other break fails the
+              repository, with every package's breaks in one error. A package never published has nothing to compare with."""
+              results, breaks = {}, []
+              baselines = published_versions(plan["org"], [p["id"] for p in repo["projects"] if p["path"] in repo["ships"]],
+                                             plan["version"])
+              for path in repo["ships"]:
+                  package_id = next(p["id"] for p in repo["projects"] if p["path"] == path)
+                  baseline = baselines.get(package_id)
+                  if not baseline:
+                      results[package_id] = {"baseline": None, "accepted": []}
+                      log(f"{package_id}: never published, no API to compare with")
+                      continue
+                  old = WORK / "api-baseline" / f"{package_id}.{baseline}.nupkg"
+                  old.parent.mkdir(parents=True, exist_ok=True)
+                  old.write_bytes(feed_package(plan["org"], package_id, baseline))
+                  new = find_package(package_id, plan["versions"][package_id])
+                  found = compare_api(tool, new, old)
+                  exceptions = (Path(pack) / path).parent / API_EXCEPTIONS
+                  left = compare_api(tool, new, old, exceptions) if found and exceptions.is_file() else found
+                  results[package_id] = {"baseline": baseline, "accepted": [f"{c}: {t}" for c, t in found if (c, t) not in left]}
+                  breaks += [(package_id, baseline, code, text) for code, text in left]
+                  log(f"{package_id}: API compared with {baseline}, {len(left)} breaking change(s), {len(found) - len(left)} accepted")
+              if breaks:
+                  for package_id, _, code, text in breaks:
+                      log(f"  {package_id}: {code}: {text}")
+                  against = ", ".join(sorted({f"{i} {b}" for i, b, _, _ in breaks}))
+                  raise TrainError(
+                      f"{len(breaks)} breaking API change(s) against {against}, first {breaks[0][2]}: {breaks[0][3]}. Keep the old "
+                      f"member, or list the change in {API_EXCEPTIONS} beside the project",
+                      [{"project": i, "code": c, "message": failure_text(f"{t} (compared with {b})")} for i, b, c, t in breaks])
+              return results
 
 
           # --- Which packages changed since their last publication (coordinator:C47) ------------------------------------
@@ -1880,6 +1982,22 @@ jobs:
                   raise TrainError(f"ref overrides name repositories that are not in the manifest: {', '.join(unknown)}")
 
 
+          def check_expected_heads(record, expected):
+              """Every repository TRAIN_EXPECTED_HEADS names is at the commit it names, among the ones just fetched: what is built
+              from here on is that commit, whatever the branch does next."""
+              wrong = []
+              for name, sha in expected.items():
+                  found = record["repos"].get(name)
+                  if not re.fullmatch(r"[0-9a-fA-F]{40}", sha):
+                      wrong.append(f"{name}: '{sha}' is not a full commit id")
+                  elif not found:
+                      wrong.append(f"{name} is not in the manifest")
+                  elif found["sha"] != sha.lower():
+                      wrong.append(f"{name}: expected {sha[:12]}, {found['ref']} is at {found['sha'][:12]}")
+              if wrong:
+                  raise TrainError("not the approved commits, nothing was built: " + "; ".join(wrong))
+
+
           def cmd_source():
               """The trusted source stage: fetch every repository the run needs (each at its ref, with main and the train/* tags)
               into a bare repository of its own, resolve the shas, read the stamp, and write the handoff: one git bundle per
@@ -1893,6 +2011,9 @@ jobs:
               org, ref = manifest["org"], train_ref()
               dry_run = os.environ.get("TRAIN_DRY_RUN", "true").lower() != "false"
               promote = bool(os.environ.get("TRAIN_PROMOTE", "").strip())
+              expected = repo_assignments(os.environ.get("TRAIN_EXPECTED_HEADS", ""), "expected head", "sha")
+              if expected and promote:
+                  raise TrainError("expected-heads does not go with promote-only, whose entries already name their commits")
               record = {"org": org, "ref": ref, "dry_run": dry_run, "mode": "promote-only" if promote else "train", "repos": {}}
               kinds = {**{r["repo"]: "repo" for r in manifest["repos"]}, **{h["repo"]: "host" for h in manifest["hosts"]},
                        **{f["repo"]: "frontend" for f in manifest["frontends"]}}
@@ -1942,6 +2063,7 @@ jobs:
                       record["at"] = promote_only_points(manifest, version, targets, repositories, record)
                   else:
                       rows = archive_frontends(manifest, record, repositories, passed_gates(manifest, record))
+              check_expected_heads(record, expected)
               (HANDOFF / "manifest.json").write_text(Path(os.environ["TRAIN_MANIFEST"]).read_text())
               (HANDOFF / "source.json").write_text(json.dumps(record, indent=2))
               url = results_url(manifest) if reuse_tests() and not promote else None
@@ -2896,6 +3018,7 @@ jobs:
               needs = {name: ({owner[p] for p in plan["repos"][name].get("consumes", []) if p in owner}
                               if plan["repos"][name].get("host") else set(plan["repo_edges"].get(name, []))) for name in names}
               jobs = build_jobs()
+              api_tool = install_api_tool() if api_check() and plan.get("ship") else None
               log(f"Building {jobs} repositor{'y' if jobs == 1 else 'ies'} at a time on {cores()} CPU(s).")
 
               # A repository is two pieces of work: its packages, then its tests. What depends on it waits for the packages only.
@@ -2904,7 +3027,11 @@ jobs:
               # in-train package, else newest(published, carry)), they are built and tested, never packed, and a failure here
               # fails the train before anything is published. Each is one piece of work, build and tests together.
               def packages_of(name):
-                  return build_repo(plan, name, plan["repos"][name], train_ids, version, env)
+                  repo = plan["repos"][name]
+                  packed = build_repo(plan, name, repo, train_ids, version, env)
+                  if api_tool and not repo.get("host"):
+                      repo["api"] = check_api(plan, api_tool, checkout_dir(PACK, name), repo)
+                  return packed
 
               def tests_of(name):
                   test_repo(name, plan["repos"][name], env)
@@ -3416,6 +3543,12 @@ jobs:
               elif plan["packages"]:
                   lines += ["", "| package | version | in-train dependencies |", "|---|---|---|"]
                   lines += [f"| {p['id']} | {p['version']} | {', '.join(p['dependencies']) or '—'} |" for p in plan["packages"]]
+              compared = {i: a for r in plan["repos"].values() for i, a in (r.get("api") or {}).items()}
+              if compared:
+                  lines += ["", "API check: " + ", ".join(
+                      f"{i} " + (f"compatible with {a['baseline']}" + (f" but for {len(a['accepted'])} accepted break(s)" if a["accepted"] else "")
+                                 if a["baseline"] else "never published") for i, a in compared.items()) + "."]
+                  lines += [f"- ⚠️ accepted break in {i}: {redact(b)}" for i, a in compared.items() for b in a["accepted"]]
               if plan.get("failed"):
                   lines += ["", f"❌ **Failed** ({len(plan['failed'])}; nothing is published):", ""]
                   lines += [f"- {name}: {redact(reason)}" for name, reason in plan["failed"].items()]
@@ -3715,6 +3848,7 @@ jobs:
       TRAIN_VERSION: ${{ inputs.version }}
       TRAIN_GATE_RUNNER: ${{ inputs.control-runner }}
       TRAIN_GATE_NODE: ${{ inputs.node-version }}
+      TRAIN_EXPECTED_HEADS: ${{ inputs.expected-heads }}
     steps:
       - uses: actions/checkout@v4
         with:
