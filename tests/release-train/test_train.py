@@ -411,6 +411,56 @@ Failed!  - Failed:     4, Passed:  9391, Skipped:     0, Total:  9395, Duration:
         self.assertEqual(joined, [15])
         self.assertLess(time.monotonic() - started, 6)
 
+    def test_a_command_still_running_when_the_time_is_up_is_stopped_with_everything_it_started(self):
+        from unittest.mock import patch
+        pid = Path(self.tmp.name) / "pid"
+        # The child ignores the polite signal, as a hung test host may.
+        child = ("import os, pathlib, signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); "
+                 f"pathlib.Path({str(pid)!r}).write_text(str(os.getpid())); time.sleep(60)")
+        script = f"import subprocess, sys; subprocess.Popen([sys.executable, '-c', {child!r}]).wait()"
+        started = time.monotonic()
+        with contextlib.redirect_stdout(io.StringIO()), patch.object(self.train, "DEADLINE", started + 3):
+            with self.assertRaises(self.train.OutOfTime) as raised:
+                self.train.run_reported([sys.executable, "-c", script])
+        self.assertLess(time.monotonic() - started, 30)
+        self.assertIn("the build's time was up", str(raised.exception))
+        self.assertEqual(raised.exception.failures, [])
+        state = Path(f"/proc/{pid.read_text()}/stat")
+        self.assertTrue(not state.exists() or state.read_text().rsplit(")", 1)[1].split()[0] == "Z")
+        with patch.object(self.train, "DEADLINE", time.monotonic() - 1), patch.object(self.train.subprocess, "Popen") as popen:
+            with self.assertRaises(self.train.OutOfTime):
+                self.train.run_reported(["dotnet", "test", "A.slnx"])
+        popen.assert_not_called()
+
+    def test_out_of_time_fails_the_build_without_blaming_a_repository(self):
+        from unittest.mock import patch
+        plan = {"train_ids": [], "version": "1.2.3.4", "selected": ["Low", "Side"], "hosts_selected": [], "repo_order": ["Low", "Side"],
+                "repo_edges": {}, "repos": {n: {"repo": n, "projects": [], "test": True} for n in ("Low", "Side")}}
+        for bad in ("-1", "1.5", "x"):
+            with patch.dict(os.environ, TRAIN_BUILD_MINUTES=bad), self.assertRaises(self.train.TrainError):
+                self.train.build_deadline()
+        for none in ("", "0"):
+            with patch.dict(os.environ, TRAIN_BUILD_MINUTES=none):
+                self.assertIsNone(self.train.build_deadline())
+        self.train.PLAN.parent.mkdir(parents=True, exist_ok=True)
+        self.train.PLAN.write_text(json.dumps(plan))
+        out = Path(self.tmp.name) / "out"
+
+        def build_repo(plan, name, *_):
+            if name == "Side":
+                raise self.train.OutOfTime("not started, the build's time was up")
+            raise self.train.TrainError("command failed (1): dotnet test Low")
+
+        with patch.dict(os.environ, TRAIN_BUILD_MINUTES="160", TRAIN_BUILD_JOBS="1", GITHUB_OUTPUT=str(out)), \
+                patch.object(self.train, "build_repo", build_repo), patch.object(self.train, "DEADLINE", None):
+            with self.assertRaises(self.train.TrainError) as raised:
+                self.train.cmd_build()
+        self.assertIn("2 failed: Low, Side; of these, out of time and not at fault: Side. Run the train again", str(raised.exception))
+        self.assertIn("Nothing is published.", str(raised.exception))
+        self.assertEqual(json.loads(self.train.PLAN.read_text())["packages"], [])
+        self.assertIn('"repo":"Low"', out.read_text())
+        self.assertNotIn("Side", out.read_text())
+
     def test_a_trusted_stage_refuses_a_reported_dotnet_command_too(self):
         self.train.trusted_stage()
         with self.assertRaises(self.train.TrainError) as raised:
@@ -3654,6 +3704,25 @@ class CarriedTests(Fixture):
         promote = self.train("promote")
         self.assertEqual(promote.returncode, 0, promote.stdout)
         self.assertEqual(self.rev("Host", "main"), state["repos"]["Host"]["sha"])
+
+    def test_a_build_out_of_time_keeps_what_passed_and_the_next_run_carries_on_from_there(self):
+        switch = self.root / "slow"
+        switch.write_text("")
+        slow = f'if (System.IO.File.Exists(@"{switch}")) System.Threading.Thread.Sleep(600000);'
+        self.commit_to("Down", "release", {"Tests/T.cs": self.noting("Down", slow)})
+        self.feed_env["TRAIN_BUILD_MINUTES"] = "1"
+        ran, done = self.go("plan", "build")
+        self.assertEqual((ran, done.returncode), (["Down", "Up"], 1), done.stdout)      # the host never started
+        self.assertIn("out of time and not at fault", done.stdout)
+        self.assertEqual(self.state()["packages"], [])
+        _, done = self.go("record-tests")
+        self.assertIn("Recorded passed tests for Up.", done.stdout)
+        self.assertNotIn("dropped any earlier pass", done.stdout)
+        self.assertNotEqual(self.train("verify").returncode, 0)
+        switch.unlink()
+        self.feed_env["TRAIN_BUILD_MINUTES"] = "30"
+        ran, done = self.go("plan", "build", "verify", "record-tests", run="102")
+        self.assertEqual((ran, done.returncode), (["Down", "Host"], 0), done.stdout)
 
     def test_a_later_failure_drops_the_pass_and_an_override_run_or_a_moved_base_records_nothing(self):
         # The tests pass only while a file outside every repository exists: the same inputs, another outcome.

@@ -282,6 +282,7 @@ then dispatch it with `dry-run: false` once the owner says yes.
 | `build-jobs` | how many repositories the train job builds and tests at once; default `0`, one for every four CPUs of the runner (a container's CPU quota counts), at least one |
 | `control-runner` | the runner label every other job runs on (merryn-gate, source, release, frontend-gates, merryn-report); default `ubuntu-latest`. Source and release hold the tokens, so name only an ephemeral runner: GitHub-hosted, or one that gives each job a fresh container or VM (coordinator:C155) |
 | `dry-run` | build, test and pack only, then upload the local feed; default `true` |
+| `build-minutes` | how long the build step may take before it stops itself; default `160`, `0` for no limit. The job's own limit is 180 minutes, and a job stopped there hands nothing on. Stopped here, the run fails and publishes nothing, but what passed is recorded, so with `reuse-tests` the next dispatch runs only the rest. What it had no time for is neither recorded as failed nor reported to Merryn as a blocker. A single repository whose build and tests take longer than this never passes: raise this and both limits |
 | `reuse-tests` | do not run a repository's tests again when an earlier run passed them on the same inputs (see "Reused test results" above); default `false` |
 | `retest` | with `reuse-tests`, run every test in this run anyway and record the results; default `false` |
 | `override` | run even when the org variable `ACTIONS_BUDGET_STATE` is `hard`. The train runs at `soft`; at `hard` only an override runs |

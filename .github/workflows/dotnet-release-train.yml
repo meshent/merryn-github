@@ -143,6 +143,10 @@ on:
         description: "How many repositories the train job builds and tests at once; 0 is one for every four CPUs of its runner (so one after another on a runner with fewer than eight)"
         type: number
         default: 0
+      build-minutes:
+        description: "How long the build step may take before it stops itself, so what passed is recorded and the next run carries on from there (with reuse-tests). Keep it about 20 minutes under the 180 the job, and perhaps its runner, allows; 0 is no limit"
+        type: number
+        default: 160
       control-runner:
         description: "The runner label every other job runs on: merryn-gate, source, release, frontend-gates and merryn-report. Source and release hold the repos and packages tokens and must start on a FRESH machine that no repository's code has touched (coordinator:C155), so name only an ephemeral runner here: GitHub-hosted, or a self-hosted runner that gives every job a new container or VM (for example a Container Apps job runner)"
         type: string
@@ -400,6 +404,7 @@ jobs:
       TRAIN_SPLIT: ${{ inputs.split }}
       TRAIN_DRY_RUN: ${{ inputs.dry-run }}
       TRAIN_BUILD_JOBS: ${{ inputs.build-jobs }}
+      TRAIN_BUILD_MINUTES: ${{ inputs.build-minutes }}
       TRAIN_REUSE_TESTS: ${{ inputs.reuse-tests && !inputs.retest }}
     steps:
       - uses: actions/setup-dotnet@v4
@@ -464,7 +469,7 @@ jobs:
 
           Environment: TRAIN_WORK, TRAIN_MANIFEST, TRAIN_REF, TRAIN_REF_OVERRIDES, TRAIN_SPLIT, TRAIN_DRY_RUN, TRAIN_VERSION, TRAIN_PROMOTE, TRAIN_FEED,
           TRAIN_HANDOFF, TRAIN_FRONTENDS, TRAIN_SOURCE_RECORD, TRAIN_EXPECTED_ORG, TRAIN_ARCHIVE, TRAIN_ARCHIVE_DIGEST,
-          TRAIN_PACKAGE_OWNERS (a local registry map), TRAIN_REUSE_TESTS, TRAIN_RUNNER, TRAIN_BUILD_JOBS, REPOS_TOKEN, PACKAGES_TOKEN, MERRYN_URL, MERRYN_TOKEN;
+          TRAIN_PACKAGE_OWNERS (a local registry map), TRAIN_REUSE_TESTS, TRAIN_RUNNER, TRAIN_BUILD_JOBS, TRAIN_BUILD_MINUTES, REPOS_TOKEN, PACKAGES_TOKEN, MERRYN_URL, MERRYN_TOKEN;
           GITHUB_STEP_SUMMARY, GITHUB_OUTPUT, GITHUB_SERVER_URL and GITHUB_API_URL as Actions sets them.
           """
           import io
@@ -473,6 +478,7 @@ jobs:
           import re
           import shlex
           import shutil
+          import signal
           import subprocess
           import sys
           import tempfile
@@ -529,6 +535,43 @@ jobs:
               def __init__(self, message, failures=()):
                   super().__init__(message)
                   self.failures = list(failures)
+
+
+          class OutOfTime(TrainError):
+              """The build used up its time (TRAIN_BUILD_MINUTES). Nothing is wrong with the repository it stopped at, so neither
+              Merryn nor the test record hears of a failure there."""
+
+
+          # When the build must stop, on the monotonic clock: set by cmd_build, None for no limit. A job GitHub stops at its own
+          # limit seals nothing, so everything its tests proved would be lost; one that stops itself first hands it on.
+          DEADLINE = None
+
+
+          def time_left():
+              """Seconds until the build must stop, never below zero; None for no limit."""
+              return None if DEADLINE is None else max(0.0, DEADLINE - time.monotonic())
+
+
+          def build_deadline():
+              asked = os.environ.get("TRAIN_BUILD_MINUTES", "").strip()
+              if asked in ("", "0"):
+                  return None
+              if not asked.isdigit():
+                  raise TrainError(f"build-minutes takes a whole number, not {asked!r}")
+              return time.monotonic() + int(asked) * 60
+
+
+          def stop_group(process):
+              """Stop a command and every process it started (dotnet test runs its tests in processes of their own)."""
+              for sign, wait_for in ((signal.SIGTERM, 10), (signal.SIGKILL, 10)):
+                  try:
+                      os.killpg(process.pid, sign)
+                  except ProcessLookupError:
+                      pass
+                  try:
+                      process.wait(timeout=wait_for)
+                  except subprocess.TimeoutExpired:
+                      continue
 
 
           # Whose work this thread does, when the build works on several repositories at once: each of its lines then starts with
@@ -672,10 +715,13 @@ jobs:
 
 
           def run_reported(args, cwd=None, env=None):
-              """run() for a build or test command: its output goes to the log as it comes, and a failure carries what it named."""
+              """run() for a build or test command: its output goes to the log as it comes, and a failure carries what it named.
+              One still running when the build's time is up is stopped, and raises OutOfTime."""
+              if time_left() == 0:
+                  raise OutOfTime("not started, the build's time was up")
               shown, reader, prefix = announce(args), FailureReader(), lane()
               process = subprocess.Popen([str(a) for a in args], cwd=cwd, env=env, text=True, encoding="utf-8", errors="replace",
-                                         stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+                                         stdout=subprocess.PIPE, stderr=subprocess.STDOUT, start_new_session=True)
 
               def copy():
                   for line in process.stdout:
@@ -687,7 +733,12 @@ jobs:
               # pipe's end.
               copier = threading.Thread(target=copy, daemon=True)
               copier.start()
-              code = process.wait()
+              try:
+                  code = process.wait(timeout=time_left())
+              except subprocess.TimeoutExpired:
+                  stop_group(process)
+                  copier.join(timeout=15)
+                  raise OutOfTime(f"stopped, the build's time was up: {shown}") from None
               copier.join(timeout=15)
               if code != 0:
                   raise TrainError(f"command failed ({code}): {shown}", reader.failures())
@@ -2882,6 +2933,8 @@ jobs:
 
 
           def cmd_build():
+              global DEADLINE
+              DEADLINE = build_deadline()
               plan = json.loads(PLAN.read_text())
               train_ids = set(plan["train_ids"])
               version, env = plan["version"], dotnet_env()
@@ -2913,7 +2966,8 @@ jobs:
               packages = {}
               failed, blocked, errors = run_build(names, [n for n in names if plan["repos"][n].get("host")], needs, jobs,
                                                   packages_of, tests_of, packages)
-              failures = [f for name in failed for f in repo_failures(name, errors[name])]
+              late = [name for name in failed if isinstance(errors[name], OutOfTime)]
+              failures = [f for name in failed if name not in late for f in repo_failures(name, errors[name])]
               # publish reads this list, so it stays empty unless every repository and host passed. In train order, whatever
               # finished first: publish pushes in this order.
               plan["packages"] = [] if failed else [p for name in names for p in packages.get(name, [])]
@@ -2924,6 +2978,8 @@ jobs:
                   output("failures", failures_output(failures))
                   raise TrainError(f"{len(failed)} failed: {', '.join(failed)}" +
                                    (f"; held back because of them: {', '.join(blocked)}" if blocked else "") +
+                                   (f"; of these, out of time and not at fault: {', '.join(late)}. Run the train again: with "
+                                    "reuse-tests it does not repeat the tests that passed" if late else "") +
                                    ". Nothing is published.")
 
 
@@ -3063,6 +3119,18 @@ jobs:
               return packages
 
 
+          def run_tests(repo, args, src, env):
+              """Run a test command and note its result. Tests the build had no time for have none: not passed, so nothing is
+              published, and not failed, so no earlier pass is dropped."""
+              repo["tests"] = "failed"  # until they pass
+              try:
+                  run_reported(args, cwd=src, env=env)
+              except OutOfTime:
+                  repo["tests"] = "out of time"
+                  raise
+              repo["tests"] = "passed"
+
+
           def test_repo(name, repo, env):
               """Run one selected repository's test gate from source, after build_repo packed it."""
               src = checkout_dir(SRC, name)
@@ -3075,9 +3143,7 @@ jobs:
                       args.append(f"-p:{SWITCH}=true")
                   args += repo["test-args"].split() if repo["test-args"] else []
                   # test-env: the manifest's acknowledgements for the runner, e.g. a suite's "no emulator here" variable.
-                  repo["tests"] = "failed"  # until they pass
-                  run_reported(args, cwd=src, env={**env, **repo.get("test-env", {})})
-                  repo["tests"] = "passed"
+                  run_tests(repo, args, src, {**env, **repo.get("test-env", {})})
               else:
                   log(f"{name}: tests skipped (\"test\": false in the manifest)")
 
@@ -3098,9 +3164,7 @@ jobs:
               elif repo["test"]:
                   args = ["dotnet", "test", repo["solution_file"], "-c", "Release"]
                   args += repo["test-args"].split() if repo["test-args"] else []
-                  repo["tests"] = "failed"  # until they pass
-                  run_reported(args, cwd=src, env=test_env)
-                  repo["tests"] = "passed"
+                  run_tests(repo, args, src, test_env)
               else:
                   log(f"{repo['repo']}: tests skipped (\"test\": false in the manifest)")
 
