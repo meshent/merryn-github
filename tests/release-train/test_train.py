@@ -432,6 +432,34 @@ Failed!  - Failed:     4, Passed:  9391, Skipped:     0, Total:  9395, Duration:
                 self.train.run_reported(["dotnet", "test", "A.slnx"])
         popen.assert_not_called()
 
+    def test_a_stopped_command_that_had_already_named_a_failure_is_a_failure(self):
+        from unittest.mock import patch
+        line = "  Failed Api.Tests.OrderTests.Ships_it [12 ms]"
+        script = f"import time; print({line!r}, flush=True); time.sleep(60)"
+        with contextlib.redirect_stdout(io.StringIO()), patch.object(self.train, "DEADLINE", time.monotonic() + 3):
+            with self.assertRaises(self.train.TrainError) as raised:
+                self.train.run_reported([sys.executable, "-c", script])
+        self.assertNotIsInstance(raised.exception, self.train.OutOfTime)
+        self.assertEqual(len(raised.exception.failures), 1)
+
+    def test_out_of_time_does_not_hide_a_failure_in_what_depends_on_it(self):
+        late, real, both = self.train.OutOfTime("late"), self.train.TrainError("real"), threading.Barrier(2)
+        needs = {"Low": set(), "Up": {"Low"}}
+
+        def tests_of(name):
+            both.wait(10)
+            raise late if name == "Low" else real
+
+        with contextlib.redirect_stdout(io.StringIO()):
+            failed, blocked, errors = self.train.run_build(list(needs), [], needs, 2, lambda name: [], tests_of, {})
+        self.assertEqual((sorted(failed), blocked), (["Low", "Up"], {}))
+        # Both late: one cause, and what never started is held back as before.
+        both.reset()
+        real = late
+        with contextlib.redirect_stdout(io.StringIO()):
+            failed, blocked, errors = self.train.run_build(list(needs), [], needs, 2, lambda name: [], tests_of, {})
+        self.assertEqual((sorted(failed), blocked), (["Low"], {"Up": ["Low"]}))
+
     def test_out_of_time_fails_the_build_without_blaming_a_repository(self):
         from unittest.mock import patch
         plan = {"train_ids": [], "version": "1.2.3.4", "selected": ["Low", "Side"], "hosts_selected": [], "repo_order": ["Low", "Side"],
@@ -3710,7 +3738,7 @@ class CarriedTests(Fixture):
         switch.write_text("")
         slow = f'if (System.IO.File.Exists(@"{switch}")) System.Threading.Thread.Sleep(600000);'
         self.commit_to("Down", "release", {"Tests/T.cs": self.noting("Down", slow)})
-        self.feed_env["TRAIN_BUILD_MINUTES"] = "1"
+        self.feed_env.update(TRAIN_BUILD_MINUTES="1", TRAIN_BUILD_JOBS="1")
         ran, done = self.go("plan", "build")
         self.assertEqual((ran, done.returncode), (["Down", "Up"], 1), done.stdout)      # the host never started
         self.assertIn("out of time and not at fault", done.stdout)
